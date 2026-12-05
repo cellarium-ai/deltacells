@@ -490,11 +490,18 @@ class ObsStore:
                 if fcntl is not None:
                     fcntl.flock(f, fcntl.LOCK_UN)
 
-    def localize(self, columns: Sequence[str] | str | None = None, *, threads: int | None = None) -> list[str]:
+    def localize(
+        self,
+        columns: Sequence[str] | str | None = None,
+        *,
+        threads: int | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> list[str]:
         """Make sure ``columns`` (default: all) are in the local cache, reading only their bytes from the dataset.
 
         Idempotent and cheap when everything is already local; safe to call from several processes at once (one of them does the
-        work, the others wait). Returns the columns that had to be fetched.
+        work, the others wait). Returns the columns that had to be fetched. If columns are fetched, ``progress`` (for example
+        to update a progress bar) is called after each tile with the number of tiles done and the number of tiles.
         """
         cols = self.columns if columns is None else self._check_columns(columns)
         if all(self._path(c).exists() for c in cols):
@@ -502,7 +509,7 @@ class ObsStore:
         with self._locked():
             missing = [c for c in cols if not self._path(c).exists()]  # another process may have fetched them meanwhile
             if missing:
-                self._build(missing, threads or self.threads)
+                self._build(missing, threads or self.threads, progress)
         return missing
 
     def _shard_metadata(self) -> list[tuple[str, int, Any]]:
@@ -517,7 +524,7 @@ class ObsStore:
             out.append((name, size, md))
         return out
 
-    def _build(self, columns: list[str], threads: int) -> None:
+    def _build(self, columns: list[str], threads: int, progress: Callable[[int, int], None] | None = None) -> None:
         shards = self._shard_metadata()
         tmps = {c: Path(f"{self._path(c)}.tmp{os.getpid()}") for c in columns}
         writers: dict[str, Any] = {}
@@ -544,6 +551,8 @@ class ObsStore:
                             sinks[c] = pa.OSFile(str(tmps[c]), "wb")
                             writers[c] = pa.ipc.new_file(sinks[c], pa.schema([pa.field(c, arr.type)]))
                         writers[c].write_batch(pa.record_batch([arr], names=[c]))
+                    if progress is not None:
+                        progress(t + 1, n_tiles)
                     if n_tiles >= 100 and (t + 1) % max(1, n_tiles // 10) == 0:
                         log.info("localized %d / %d tiles", t + 1, n_tiles)
             for c in columns:
@@ -612,8 +621,10 @@ class ObsStore:
             self.localize(missing)
         tile_ids = np.searchsorted(self._limits, idx, side="right")
         local = idx - self._starts[tile_ids]
-        tiles = list(dict.fromkeys(tile_ids.tolist()))
-        sels = {t: np.nonzero(tile_ids == t)[0] for t in tiles}
+        order = np.argsort(tile_ids, kind="stable")  # the cells grouped by tile, by sorting (not one scan per tile)
+        tile_array, starts = np.unique(tile_ids[order], return_index=True)
+        tiles = tile_array.tolist()
+        sels = dict(zip(tiles, np.split(order, starts[1:])))
         out: dict[str, np.ndarray] = {}
         for c in cols:
             for attempt in (0, 1):

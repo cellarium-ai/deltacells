@@ -488,6 +488,18 @@ def test_localize_is_additive_and_leaves_existing_files_alone(wide, cache):
     assert not [p for p in store.cache_dir.iterdir() if ".tmp" in p.name]
 
 
+def test_localize_reports_progress_for_each_tile(wide, cache):
+    root, _ = wide
+    store = open_dataset(root, cache_dir=cache).obs
+    calls: list[tuple[int, int]] = []
+    store.localize(["donor"], progress=lambda done, total: calls.append((done, total)))
+    n_tiles = store.manifest.n_tiles
+    assert calls == [(t, n_tiles) for t in range(1, n_tiles + 1)]
+    calls.clear()
+    store.localize(["donor"], progress=lambda done, total: calls.append((done, total)))  # nothing to fetch
+    assert calls == []
+
+
 def test_threads_do_not_change_the_result(wide, tmp_path):
     root, obs = wide
     results = []
