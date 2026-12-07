@@ -85,6 +85,36 @@ def test_bench_pipeline(synthetic, capsys):
     assert "workers=0" in out and "workers=1" in out and "throttled" in out
 
 
+def test_bench_hot_paths(synthetic, capsys):
+    import json
+
+    mod = _load("bench_hot_paths")
+    assert mod.main([synthetic, "--repeats", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "parse a tile" in out and "get_batch, streamed: 300 cells, 3 tiles" in out
+    assert mod.main([synthetic, "--repeats", "1", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["module"].endswith("__init__.py") and len(result["seconds"]) == 10
+    assert all(s > 0 for s in result["seconds"].values())
+
+
+def test_compare_versions(synthetic, capsys):
+    """Against HEAD (exported with git archive): needs a git checkout and the C extension built in src/ (an editable install)."""
+    import glob
+    import shutil
+    import subprocess
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    if shutil.which("git") is None or subprocess.run(["git", "-C", root, "rev-parse"], capture_output=True).returncode:
+        pytest.skip("not a git checkout")
+    pkg = os.path.join(root, "src", "deltacells")
+    if not any(glob.glob(os.path.join(pkg, f"_core.*{ext}")) for ext in (".so", ".pyd")):
+        pytest.skip("the C extension is not built in src/")
+    assert _load("compare_versions").main([synthetic, "--base", "HEAD", "--rounds", "1", "--repeats", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "base: HEAD" in out and "parse a tile" in out and "get_batch, streamed" in out
+
+
 def test_check_against_h5ad(tmp_path):
     anndata = pytest.importorskip("anndata")
     import numpy as np
