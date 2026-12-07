@@ -60,6 +60,7 @@ without publishing.
 ```bash
 python benchmarks/make_synthetic.py /tmp/syn --n-cells 50000 --n-genes 30000     # synthetic data, no h5ad needed
 deltacells convert --h5ad-glob "shards/*.h5ad" --output /tmp/real                # or convert real shards
+python benchmarks/bench_hot_paths.py /tmp/real                                  # time per call of each hot path (parse, decode, get_batch, ...)
 python benchmarks/bench_decode.py /tmp/real
 python benchmarks/make_synthetic.py /tmp/syn --obs-columns 20                    # synthetic data with obs
 python benchmarks/bench_obs.py /tmp/real --columns cell_type,donor_id             # obs: bytes read, localization time, lookup latency
@@ -71,8 +72,21 @@ python benchmarks/bench_compression.py /tmp/real --levels 3,12,19 --chunks 1,8
 python benchmarks/check_against_h5ad.py /tmp/real "shards/*.h5ad"                # cell-by-cell comparison with the source
 ```
 
-`make benchmark` runs all of these that need no real data (synthetic data, then decode, compression, obs and pipeline benchmarks);
-see the comment above that target in the `Makefile` for the settings (`BENCH_DIR`, `BENCH_CELLS`, `BENCH_GENES`, ...).
+`make benchmark` runs all of these that need no real data (synthetic data, then hot-path, decode, compression, obs and pipeline
+benchmarks); see the comment above that target in the `Makefile` for the settings (`BENCH_DIR`, `BENCH_CELLS`, `BENCH_GENES`, ...).
+
+To check that a change makes nothing slower, compare the working tree with another revision:
+
+```bash
+make benchmark-compare                 # against main; or BASE=v0.1.2, BENCH_ROUNDS=10
+python benchmarks/compare_versions.py /tmp/syn --base main --rounds 6
+```
+
+`compare_versions.py` exports the base revision with `git archive` into a temporary directory, builds its C extension there, and
+runs `bench_hot_paths.py` alternately with the base and with the working tree (uncommitted changes included), each run in a fresh
+process. Alternating in one session matters: the same code can measure several percent faster or slower in another session. It
+prints, for each path, the median of each version, their ratio, their spreads and the p-value of an exact Mann-Whitney test, and
+flags the paths with p < 0.01. Identical code still gets a flag in about one comparison in ten, so rerun when a path is flagged.
 
 Benchmarking notes: run on an otherwise idle machine (the pipeline benchmark needs a few GB of free RAM per worker); the
 `bench_pipeline` timing stops at the last received batch so that DataLoader worker shutdown is not counted, and very small

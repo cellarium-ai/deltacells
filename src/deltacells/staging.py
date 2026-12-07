@@ -12,14 +12,12 @@
 from __future__ import annotations
 
 import contextlib
-import itertools
 import os
 import shutil
 import tempfile
 import threading
-from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,17 +28,6 @@ from deltacells.sink import get_filesystem, is_remote, retry, split_url
 # Block size of the cache of a remote file: the metadata of an h5ad file is read with a few requests of this size (with the
 # 64 KB that fsspec uses by default it takes about a hundred requests per file, which is 10 times slower).
 BLOCK_SIZE = 8 << 20
-
-
-def ordered_map(pool: Executor, fn: Callable[[Any], Any], items: Iterable[Any], window: int) -> Iterator[Any]:
-    """``map`` over a thread or process pool that yields results in order, with at most ``window`` tasks in flight."""
-    it = iter(items)
-    pending: deque = deque(pool.submit(fn, x) for x in itertools.islice(it, window))
-    while pending:
-        result = pending.popleft().result()
-        for x in itertools.islice(it, 1):
-            pending.append(pool.submit(fn, x))
-        yield result
 
 
 def _read_elem(group: Any) -> Any:

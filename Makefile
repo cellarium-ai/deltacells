@@ -1,4 +1,4 @@
-.PHONY: install uninstall lint docs format typecheck test test-dataloader benchmark FORCE
+.PHONY: install uninstall lint docs format typecheck test test-dataloader benchmark benchmark-compare FORCE
 
 install: FORCE
 	pip install -e .[dev]
@@ -40,13 +40,25 @@ BENCH_GENES ?= 30000
 BENCH_NNZ ?= 3000
 BENCH_THREADS ?= 1,2,4,8
 BENCH_WORKERS ?= 0,1,2,4
+BENCH_SYNTHETIC = python benchmarks/make_synthetic.py $(BENCH_DIR) --n-cells $(BENCH_CELLS) --n-genes $(BENCH_GENES) --mean-nnz $(BENCH_NNZ) --obs-columns 20
 
 benchmark: FORCE
-	python benchmarks/make_synthetic.py $(BENCH_DIR) --n-cells $(BENCH_CELLS) --n-genes $(BENCH_GENES) --mean-nnz $(BENCH_NNZ) --obs-columns 20 --overwrite
+	$(BENCH_SYNTHETIC) --overwrite
+	python benchmarks/bench_hot_paths.py $(BENCH_DIR)
 	python benchmarks/bench_decode.py $(BENCH_DIR) --threads $(BENCH_THREADS)
 	python benchmarks/bench_compression.py $(BENCH_DIR) --levels 3,12,19 --chunks 1,8
 	python benchmarks/bench_obs.py $(BENCH_DIR)
 	python benchmarks/bench_pipeline.py $(BENCH_DIR) --workers $(BENCH_WORKERS)
 	python benchmarks/bench_pipeline.py $(BENCH_DIR) --workers 2 --bandwidth-mbps 150 --latency-ms 50  # emulate a remote store
+
+# Compare the speed of the hot paths in this working tree (uncommitted changes included) with that of the git revision BASE,
+# alternating between the two (see benchmarks/compare_versions.py). Uses the synthetic dataset in BENCH_DIR, made first if it is
+# not there. Takes about two minutes. For example:  make benchmark-compare BASE=v0.1.2 BENCH_ROUNDS=10
+BASE ?= main
+BENCH_ROUNDS ?= 6
+
+benchmark-compare: FORCE
+	test -f $(BENCH_DIR)/manifest.json || $(BENCH_SYNTHETIC)
+	python benchmarks/compare_versions.py $(BENCH_DIR) --base $(BASE) --rounds $(BENCH_ROUNDS)
 
 FORCE:

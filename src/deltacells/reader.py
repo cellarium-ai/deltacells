@@ -14,21 +14,38 @@ import numpy as np
 import scipy.sparse as sp
 
 from deltacells import _core
-from deltacells.format import FormatError, TileInfo, parse_tile_info, parse_tile_prefix, payload_crc32
+from deltacells.format import (
+    ChunkInfo,
+    FormatError,
+    TileInfo,
+    byte_view,
+    parse_tile_info,
+    parse_tile_prefix,
+    payload_crc32,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     import torch
 
 
+# made once: building a dtype costs ~90 ns, which shows in the fixed cost of a call such as ``get_batch``
+_INT32 = np.dtype(np.int32)
+_FLOAT32 = np.dtype(np.float32)
+
+
 def as_values_dtype(dtype: Any) -> np.dtype:
     """Normalize a requested value dtype; only int32 (raw counts) and float32 are supported."""
     dt = np.dtype(dtype)
-    if dt not in (np.dtype(np.int32), np.dtype(np.float32)):
+    if dt not in (_INT32, _FLOAT32):
         raise ValueError(f"values dtype must be int32 or float32, got {dt}")
     return dt
 
 
-def _check_out(arr: np.ndarray, name: str, n: int, dtype: np.dtype) -> None:
+def _out_buffer(arr: np.ndarray | None, name: str, n: int, dtype: np.dtype) -> np.ndarray:
+    """An output buffer of at least ``n`` elements: a new one if ``arr`` is ``None``, else ``arr`` after checking that it is
+    a writable contiguous 1-D array of ``dtype`` that is long enough."""
+    if arr is None:
+        return np.empty(n, dtype=dtype)
     if (
         not isinstance(arr, np.ndarray)
         or arr.dtype != dtype
@@ -39,6 +56,7 @@ def _check_out(arr: np.ndarray, name: str, n: int, dtype: np.dtype) -> None:
         raise ValueError(f"{name} must be a writable contiguous 1-D {dtype} numpy array")
     if len(arr) < n:
         raise ValueError(f"{name} holds {len(arr)} elements but {n} are required")
+    return arr
 
 
 @dataclass
@@ -142,16 +160,22 @@ class DecodedTile:
         vdt = as_values_dtype(values_dtype)
         out_indptr = row_offsets(self.indptr, rows)
         nnz = int(out_indptr[-1])
-        if out_indices is None:
-            out_indices = np.empty(nnz, dtype=np.int32)
-        else:
-            _check_out(out_indices, "out_indices", nnz, np.dtype(np.int32))
-        if out_values is None:
-            out_values = np.empty(nnz, dtype=vdt)
-        else:
-            _check_out(out_values, "out_values", nnz, vdt)
+        out_indices = _out_buffer(out_indices, "out_indices", nnz, _INT32)
+        out_values = _out_buffer(out_values, "out_values", nnz, vdt)
         gather_into(self.indptr, self.indices, self.values, rows, out_indptr[:-1].copy(), out_indices, out_values)
         return SparseBatch(out_indptr, out_indices[:nnz], out_values[:nnz], self.n_genes)
+
+
+def _validated_indptr(buf: Any, n_cells: int, nnz: int, indptr_off: int, chunks: tuple[ChunkInfo, ...]) -> np.ndarray:
+    """The ``indptr`` (int64, ``n_cells + 1``) in the tile blob ``buf`` (any bytes-like object), checked against ``nnz`` and
+    the chunk table. It is an aligned native copy (80 bytes per 10 cells), so that C code never reads misaligned integers."""
+    indptr = np.frombuffer(buf, dtype="<i8", count=n_cells + 1, offset=indptr_off).astype(np.int64)
+    if indptr[0] != 0 or indptr[-1] != nnz or np.any(np.diff(indptr) < 0):
+        raise FormatError("invalid indptr")
+    for c in chunks:
+        if indptr[c.cell_lo] != c.nnz_lo or indptr[c.cell_hi] != c.nnz_hi:
+            raise FormatError("indptr does not match the chunk table")
+    return indptr
 
 
 def read_tile_prefix_indptr(buf, *, n_cells: int, n_genes: int, size: int | None = None) -> np.ndarray:
@@ -160,13 +184,7 @@ def read_tile_prefix_indptr(buf, *, n_cells: int, n_genes: int, size: int | None
     :func:`deltacells.format.parse_tile_prefix`; ``n_cells``, ``n_genes`` and ``size`` are what the manifest says).
     Raises :class:`FormatError` if it is not valid."""
     nnz, indptr_off, chunks = parse_tile_prefix(buf, n_cells=n_cells, n_genes=n_genes, size=size)
-    indptr = np.frombuffer(buf, dtype="<i8", count=n_cells + 1, offset=indptr_off).astype(np.int64)
-    if indptr[0] != 0 or indptr[-1] != nnz or np.any(np.diff(indptr) < 0):
-        raise FormatError("invalid indptr")
-    for c in chunks:
-        if indptr[c.cell_lo] != c.nnz_lo or indptr[c.cell_hi] != c.nnz_hi:
-            raise FormatError("indptr does not match the chunk table")
-    return indptr
+    return _validated_indptr(buf, n_cells, nnz, indptr_off, chunks)
 
 
 class Tile:
@@ -179,25 +197,12 @@ class Tile:
 
     def __init__(self, data, *, verify: bool = False) -> None:
         self._data = data
-        self._mv = memoryview(data)
-        if self._mv.ndim != 1 or self._mv.itemsize != 1:
-            self._mv = self._mv.cast("B")
+        self._mv = byte_view(data)
         self.info: TileInfo = parse_tile_info(self._mv)
         if verify:
             self.verify()
-        # an aligned native-endian copy (80 bytes per 10 cells) so that C code never reads misaligned integers
-        self.indptr = np.frombuffer(
-            self._mv, dtype="<i8", count=self.info.n_cells + 1, offset=self.info.indptr_off
-        ).astype(np.int64)
-        if (
-            self.indptr[0] != 0
-            or self.indptr[-1] != self.info.nnz
-            or (len(self.indptr) > 1 and np.any(np.diff(self.indptr) < 0))
-        ):
-            raise FormatError("invalid indptr")
-        for c in self.info.chunks:
-            if self.indptr[c.cell_lo] != c.nnz_lo or self.indptr[c.cell_hi] != c.nnz_hi:
-                raise FormatError("indptr does not match the chunk table")
+        info = self.info
+        self.indptr = _validated_indptr(self._mv, info.n_cells, info.nnz, info.indptr_off, info.chunks)
 
     @property
     def n_cells(self) -> int:
@@ -246,14 +251,8 @@ class Tile:
         """
         info = self.info
         vdt = as_values_dtype(values)
-        if out_indices is None:
-            out_indices = np.empty(info.nnz, dtype=np.int32)
-        else:
-            _check_out(out_indices, "out_indices", info.nnz, np.dtype(np.int32))
-        if out_values is None:
-            out_values = np.empty(info.nnz, dtype=vdt)
-        else:
-            _check_out(out_values, "out_values", info.nnz, vdt)
+        out_indices = _out_buffer(out_indices, "out_indices", info.nnz, _INT32)
+        out_values = _out_buffer(out_values, "out_values", info.nnz, vdt)
         if info.nnz == 0:
             return DecodedTile(self.indptr, out_indices[:0], out_values[:0], info.n_genes)
 
@@ -263,7 +262,7 @@ class Tile:
             scratch = np.empty(need, dtype=np.uint8)
         elif scratch.dtype != np.uint8 or len(scratch) < need or not scratch.flags.writeable:
             raise ValueError(f"scratch must be a writable uint8 array of at least {need} bytes")
-        to_float = vdt == np.dtype(np.float32)
+        to_float = vdt == _FLOAT32
         per_thread = info.scratch_nbytes
 
         def run(t: int) -> None:

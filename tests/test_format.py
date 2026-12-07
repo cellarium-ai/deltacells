@@ -1,13 +1,16 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import struct
+
 import numpy as np
 import pytest
 from conftest import make_counts
 
 import deltacells
 from deltacells import FormatError, Tile, encode_tile
-from deltacells.format import CHUNK_ENTRY_SIZE, HEADER_SIZE, MAGIC, parse_tile_info
+from deltacells.format import CHUNK_ENTRY_SIZE, HEADER_SIZE, MAGIC, ChunkInfo, pack_chunk, parse_tile_info
+from deltacells.reader import read_tile_prefix_indptr
 
 
 @pytest.fixture
@@ -117,6 +120,86 @@ def test_wrong_decompressed_size_detected():
     blob[c.gaps_off : c.gaps_off + len(bad)] = bad
     with pytest.raises(ValueError, match="corrupt"):
         Tile(bytes(blob)).decode()
+
+
+def _add_u64(b: bytearray, off: int, delta: int) -> None:
+    b[off : off + 8] = (int.from_bytes(b[off : off + 8], "little") + delta).to_bytes(8, "little")
+
+
+def _bad_magic(b, info):
+    b[:8] = b"XXXXXXXX"
+
+
+def _bad_version(b, info):
+    b[8] = 99
+
+
+def _bad_flags(b, info):
+    b[12] = 1
+
+
+def _chunk_gap(b, info):
+    _add_u64(b, HEADER_SIZE + CHUNK_ENTRY_SIZE, 1)  # cell_lo of chunk 1
+
+
+def _chunks_too_short(b, info):
+    _add_u64(b, HEADER_SIZE + (info.n_chunks - 1) * CHUNK_ENTRY_SIZE + 8, -1)  # cell_hi of the last chunk
+
+
+def _bad_indptr(b, info):
+    off = info.indptr_off + 8 * 5
+    b[off : off + 8] = (10**9).to_bytes(8, "little")
+
+
+def _chunk_boundary_off_indptr(b, info):
+    _add_u64(b, HEADER_SIZE + 24, 1)  # nnz_hi of chunk 0 ...
+    _add_u64(
+        b, HEADER_SIZE + CHUNK_ENTRY_SIZE + 16, 1
+    )  # ... and nnz_lo of chunk 1: contiguous, but not where indptr says
+
+
+@pytest.mark.parametrize(
+    "corrupt, message",
+    [
+        (_bad_magic, "magic"),
+        (_bad_version, "version"),
+        (_bad_flags, "flags"),
+        (_chunk_gap, "contiguous"),
+        (_chunks_too_short, "do not cover"),
+        (_bad_indptr, "invalid indptr"),
+        (_chunk_boundary_off_indptr, "does not match the chunk table"),
+    ],
+)
+def test_whole_tile_and_prefix_reject_alike(blob, corrupt, message):
+    """The checks that the whole-tile and the prefix parsers share give the same errors."""
+    info = parse_tile_info(blob)
+    b = bytearray(blob)
+    corrupt(b, info)
+    with pytest.raises(FormatError, match=message):
+        Tile(bytes(b))
+    prefix = bytes(b[: info.indptr_off + 8 * (info.n_cells + 1)])
+    with pytest.raises(FormatError, match=message):
+        read_tile_prefix_indptr(prefix, n_cells=info.n_cells, n_genes=info.n_genes, size=len(blob))
+
+
+def test_prefix_indptr_matches_tile(blob):
+    info = parse_tile_info(blob)
+    prefix = blob[: info.indptr_off + 8 * (info.n_cells + 1)]
+    indptr = read_tile_prefix_indptr(prefix, n_cells=info.n_cells, n_genes=info.n_genes, size=len(blob))
+    assert indptr.dtype == np.int64 and np.array_equal(indptr, Tile(blob).indptr)
+
+
+def test_chunk_entry_field_order():
+    """The fields of ``ChunkInfo`` are in the on-disk order of a chunk-table entry (``pack_chunk`` relies on it)."""
+    names = ["cell_lo", "cell_hi", "nnz_lo", "nnz_hi", "gaps_off", "gaps_len", "vals_off", "vals_len"]
+    names += ["vexc_off", "vexc_len", "gexc_off", "gexc_len"]
+    c = ChunkInfo(*range(1, 13))
+    raw = pack_chunk(c)
+    assert len(raw) == CHUNK_ENTRY_SIZE
+    assert struct.unpack("<12Q", raw) == tuple(range(1, 13))
+    assert [getattr(c, n) for n in names] == list(range(1, 13))
+    assert c.nnz == 4 - 3
+    assert ChunkInfo(0, 1, 0, 5, 8, 4, 16, 4)[8:] == (0, 0, 0, 0)  # no exception frames by default
 
 
 def test_public_names():

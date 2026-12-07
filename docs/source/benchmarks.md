@@ -160,7 +160,7 @@ The benchmark scripts live in `benchmarks/`. The simplest way to run them is on 
 make benchmark
 ```
 
-This generates a synthetic dataset and runs the decode, compression, obs and DataLoader benchmarks on it. The size, thread counts
+This generates a synthetic dataset and runs the hot-path, decode, compression, obs and DataLoader benchmarks on it. The size, thread counts
 and worker counts can be changed on the command line, for example
 `make benchmark BENCH_CELLS=100000 BENCH_THREADS=1,2,4 BENCH_WORKERS=0,2,4`. Run it on an otherwise idle machine; the pipeline
 benchmark needs a few GB of free memory per worker.
@@ -168,6 +168,7 @@ benchmark needs a few GB of free memory per worker.
 To measure on your own data, convert it first (see [Converting h5ad files](convert.md)) and run the scripts directly:
 
 ```bash
+python benchmarks/bench_hot_paths.py DATASET              # time per call of parsing, decoding, gathering, get_batch, ...
 python benchmarks/bench_decode.py DATASET                 # decode and gather speed of single tiles
 python benchmarks/bench_pipeline.py DATASET --workers 0,1,2,4    # DataLoader throughput
 python benchmarks/bench_pipeline.py DATASET --workers 2 --bandwidth-mbps 150 --latency-ms 50   # emulate a remote store
