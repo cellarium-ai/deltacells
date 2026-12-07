@@ -21,10 +21,11 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
+from deltacells._concurrency import ordered_map
 from deltacells.manifest import DEFAULT_OBS_TILES_PER_FILE, Manifest
 from deltacells.progress import DEFAULT_INTERVAL, Progress, format_duration, say_flushed
 from deltacells.sink import is_remote, open_sink
-from deltacells.staging import BYTES_PER_NNZ, FileMeta, Stager, ordered_map, read_h5ad_meta
+from deltacells.staging import FileMeta, Stager, read_h5ad_meta
 from deltacells.writer import DEFAULT_CHUNKS, DEFAULT_LEVEL, DatasetWriter, write_tile_file
 
 try:  # optional: needed only to store obs / var
@@ -58,8 +59,8 @@ def resolve_files(patterns: Sequence[str] | str, sort: bool = True) -> list[str]
     return sorted(files, key=natural_sort_key) if sort else list(files)
 
 
-# A worker's peak memory is about this many bytes per nonzero of its tile plus a fixed base (see ``_default_workers``).
-_BYTES_PER_NNZ = BYTES_PER_NNZ
+# A worker's peak memory is this fixed base plus about 1.5 times the working memory of the rows of X in its tile (estimated
+# by ``staging.x_work_bytes``); see ``_default_workers``.
 _WORKER_BASE_BYTES = 400 * 2**20
 _MEMORY_FRACTION = 0.7  # of the available memory that the workers may use
 _SCAN_THREADS = 16  # files whose metadata is read at the same time in threads (see ``_scan_processes``)

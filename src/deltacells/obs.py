@@ -22,12 +22,10 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
-import itertools
 import json
 import logging
 import os
 import warnings
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -40,6 +38,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from deltacells._concurrency import ordered_map
 from deltacells.backends import Backend, RangeFile
 from deltacells.manifest import OBS_SCHEMA_NAME, VAR_TABLE_NAME, Manifest
 
@@ -374,19 +373,6 @@ def resolve_cache_dir(cache_dir: str | os.PathLike | None = None) -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "deltacells"
 
 
-def _ordered_map(
-    pool: ThreadPoolExecutor, fn: Callable[[Any], Any], items: Iterable[Any], window: int
-) -> Iterator[Any]:
-    """``map`` over a thread pool that yields results in order while keeping at most ``window`` tasks in flight."""
-    it = iter(items)
-    pending: deque = deque(pool.submit(fn, x) for x in itertools.islice(it, window))
-    while pending:
-        result = pending.popleft().result()
-        for x in itertools.islice(it, 1):
-            pending.append(pool.submit(fn, x))
-        yield result
-
-
 class _CorruptCache(RuntimeError):
     pass
 
@@ -415,7 +401,7 @@ class ObsStore:
         self._dtypes: dict[str, pd.CategoricalDtype] = {}
         self._readers: dict[str, tuple[Any, Any]] = {}  # column -> (memory map, IPC reader)
         self._limits = self.manifest.limits
-        self._starts = np.concatenate([[0], self._limits[:-1]]).astype(np.int64)
+        self._starts = self.manifest.starts
 
     def __getstate__(self) -> dict[str, Any]:
         return {
@@ -540,7 +526,7 @@ class ObsStore:
 
         try:
             with ThreadPoolExecutor(threads) as pool:
-                for t, table in enumerate(_ordered_map(pool, read_tile, range(n_tiles), window=max(2, 2 * threads))):
+                for t, table in enumerate(ordered_map(pool, read_tile, range(n_tiles), window=max(2, 2 * threads))):
                     if table.num_rows != self.manifest.tile_cells[t]:
                         raise ValueError(
                             f"obs row group {t} has {table.num_rows} rows, expected {self.manifest.tile_cells[t]}"

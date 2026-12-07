@@ -124,23 +124,58 @@ def pack_chunk(chunk: ChunkInfo) -> bytes:
     )
 
 
-def parse_tile_info(buf) -> TileInfo:
-    """Parse and validate the header and chunk table of a tile blob (any bytes-like object)."""
+def byte_view(buf) -> memoryview:
+    """A flat memoryview of the bytes of ``buf`` (any bytes-like object, such as ``bytes``, an ``ndarray`` or an ``mmap``)."""
     mv = memoryview(buf)
     if mv.ndim != 1 or mv.itemsize != 1:
         mv = mv.cast("B")
+    return mv
+
+
+def _unpack_header(mv: memoryview) -> tuple:
+    """The fields of the header (``mv`` holds at least ``HEADER_SIZE`` bytes), after checking its magic, version and flags."""
+    fields = _HEADER.unpack_from(mv, 0)
+    if fields[0] != MAGIC:
+        raise FormatError("bad magic: not a deltacells tile")
+    if fields[1] != VERSION:
+        raise FormatError(f"unsupported tile format version {fields[1]} (this build reads version {VERSION})")
+    if fields[2] != 0:
+        raise FormatError(f"unsupported flags {fields[2]:#x}")
+    return fields
+
+
+def _read_chunks(
+    mv: memoryview, n_chunks: int, n_cells: int, nnz: int, streams_within: tuple[int, int] | None = None
+) -> tuple[ChunkInfo, ...]:
+    """The chunk table, checked to cover all ``n_cells`` cells and ``nnz`` nonzeros contiguously. With ``streams_within =
+    (lo, size)``, also check that every stream of a chunk is 8-byte aligned and lies in ``[lo, size)``."""
+    lo, size = streams_within or (0, 0)  # unpacked once, outside the loop
+    chunks = []
+    cell, pos = 0, 0
+    for i in range(n_chunks):
+        c = ChunkInfo(*_CHUNK.unpack_from(mv, HEADER_SIZE + i * CHUNK_ENTRY_SIZE))
+        if c.cell_lo != cell or c.cell_hi < c.cell_lo or c.nnz_lo != pos or c.nnz_hi < c.nnz_lo:
+            raise FormatError(f"chunk {i} is not contiguous with the previous chunk")
+        if streams_within is not None:
+            streams = [(c.gaps_off, c.gaps_len), (c.vals_off, c.vals_len)]
+            streams += [(o, n) for o, n in ((c.vexc_off, c.vexc_len), (c.gexc_off, c.gexc_len)) if n]
+            for off, length in streams:
+                if off % 8 != 0 or off < lo or off > size or length > size - off:
+                    raise FormatError(f"chunk {i} stream lies outside the blob")
+        cell, pos = c.cell_hi, c.nnz_hi
+        chunks.append(c)
+    if cell != n_cells or pos != nnz:
+        raise FormatError("chunks do not cover all cells / nonzeros")
+    return tuple(chunks)
+
+
+def parse_tile_info(buf) -> TileInfo:
+    """Parse and validate the header and chunk table of a tile blob (any bytes-like object)."""
+    mv = byte_view(buf)
     size = len(mv)
     if size < HEADER_SIZE:
         raise FormatError("blob is smaller than the tile header")
-    magic, version, flags, n_cells, nnz, n_genes, n_chunks, indptr_off, total_size, crc32, _ = _HEADER.unpack_from(
-        mv, 0
-    )
-    if magic != MAGIC:
-        raise FormatError("bad magic: not a deltacells tile")
-    if version != VERSION:
-        raise FormatError(f"unsupported tile format version {version} (this build reads version {VERSION})")
-    if flags != 0:
-        raise FormatError(f"unsupported flags {flags:#x}")
+    _, version, flags, n_cells, nnz, n_genes, n_chunks, indptr_off, total_size, crc32, _ = _unpack_header(mv)
     if total_size != size:
         raise FormatError(f"size mismatch: header says {total_size} bytes, blob has {size} (truncated or padded?)")
     if n_genes == 0 or n_genes > MAX_GENES:
@@ -149,22 +184,8 @@ def parse_tile_info(buf) -> TileInfo:
     indptr_end = indptr_off + 8 * (n_cells + 1)
     if table_end > size or indptr_off % 8 != 0 or indptr_off < table_end or indptr_end > size:
         raise FormatError("inconsistent chunk table / indptr offsets")
-    chunks = []
-    cell, pos = 0, 0
-    for i in range(n_chunks):
-        c = ChunkInfo(*_CHUNK.unpack_from(mv, HEADER_SIZE + i * CHUNK_ENTRY_SIZE))
-        if c.cell_lo != cell or c.cell_hi < c.cell_lo or c.nnz_lo != pos or c.nnz_hi < c.nnz_lo:
-            raise FormatError(f"chunk {i} is not contiguous with the previous chunk")
-        streams = [(c.gaps_off, c.gaps_len), (c.vals_off, c.vals_len)]
-        streams += [(off, length) for off, length in ((c.vexc_off, c.vexc_len), (c.gexc_off, c.gexc_len)) if length]
-        for off, length in streams:
-            if off % 8 != 0 or off < indptr_end or off > size or length > size - off:
-                raise FormatError(f"chunk {i} stream lies outside the blob")
-        cell, pos = c.cell_hi, c.nnz_hi
-        chunks.append(c)
-    if cell != n_cells or pos != nnz:
-        raise FormatError("chunks do not cover all cells / nonzeros")
-    return TileInfo(version, flags, n_cells, nnz, n_genes, indptr_off, total_size, crc32, tuple(chunks))
+    chunks = _read_chunks(mv, n_chunks, n_cells, nnz, streams_within=(indptr_end, size))
+    return TileInfo(version, flags, n_cells, nnz, n_genes, indptr_off, total_size, crc32, chunks)
 
 
 def parse_tile_prefix(
@@ -178,18 +199,10 @@ def parse_tile_prefix(
     of it); what needs the rest of the blob, that every stream lies inside it, is checked by :func:`parse_tile_info` when the
     whole tile is parsed.
     """
-    mv = memoryview(buf)
-    if mv.ndim != 1 or mv.itemsize != 1:
-        mv = mv.cast("B")
+    mv = byte_view(buf)
     if len(mv) < HEADER_SIZE:
         raise FormatError("the start of the tile is smaller than the tile header")
-    magic, version, flags, h_cells, nnz, h_genes, n_chunks, indptr_off, total_size, _, _ = _HEADER.unpack_from(mv, 0)
-    if magic != MAGIC:
-        raise FormatError("bad magic: not a deltacells tile")
-    if version != VERSION:
-        raise FormatError(f"unsupported tile format version {version} (this build reads version {VERSION})")
-    if flags != 0:
-        raise FormatError(f"unsupported flags {flags:#x}")
+    _, _, _, h_cells, nnz, h_genes, n_chunks, indptr_off, total_size, _, _ = _unpack_header(mv)
     if h_cells != n_cells or h_genes != n_genes:
         raise FormatError(
             f"the tile has {h_cells} cells and {h_genes} genes, the manifest says {n_cells} and {n_genes}"
@@ -202,17 +215,7 @@ def parse_tile_prefix(
         raise FormatError("inconsistent chunk table / indptr offsets")
     if indptr_end > len(mv):
         raise FormatError(f"the start of the tile has {len(mv)} bytes, but its indptr ends at byte {indptr_end}")
-    chunks = []
-    cell, pos = 0, 0
-    for i in range(n_chunks):
-        c = ChunkInfo(*_CHUNK.unpack_from(mv, HEADER_SIZE + i * CHUNK_ENTRY_SIZE))
-        if c.cell_lo != cell or c.cell_hi < c.cell_lo or c.nnz_lo != pos or c.nnz_hi < c.nnz_lo:
-            raise FormatError(f"chunk {i} is not contiguous with the previous chunk")
-        cell, pos = c.cell_hi, c.nnz_hi
-        chunks.append(c)
-    if cell != n_cells or pos != nnz:
-        raise FormatError("chunks do not cover all cells / nonzeros")
-    return nnz, indptr_off, tuple(chunks)
+    return nnz, indptr_off, _read_chunks(mv, n_chunks, n_cells, nnz)
 
 
 def payload_crc32(buf) -> int:

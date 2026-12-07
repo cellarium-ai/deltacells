@@ -13,12 +13,13 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
 
+from deltacells._concurrency import ordered_map
 from deltacells.backends import Backend, open_backend
 from deltacells.format import CHUNK_ENTRY_SIZE, HEADER_SIZE, FormatError
 from deltacells.manifest import GENE_ORDER_NAME, MANIFEST_NAME, VAR_NAMES_NAME, Manifest
@@ -26,7 +27,7 @@ from deltacells.reader import (
     DecodedTile,
     SparseBatch,
     Tile,
-    _check_out,
+    _out_buffer,
     as_values_dtype,
     gather_into,
     read_tile_prefix_indptr,
@@ -47,24 +48,6 @@ class _StaleLayout(Exception):
     def __init__(self, tile: int) -> None:
         super().__init__(tile)
         self.tile = tile
-
-
-def _ordered_map(
-    pool: ThreadPoolExecutor, fn: Callable[[Any], Any], items: Iterable[Any], window: int
-) -> Iterator[Any]:
-    """``map`` over a thread pool that yields the results in order, keeping at most ``window`` tasks in flight (and so at most
-    that many results waiting)."""
-    it = iter(items)
-    pending: deque[Future] = deque(pool.submit(fn, x) for x in itertools.islice(it, window))
-    try:
-        while pending:
-            result = pending.popleft().result()
-            for x in itertools.islice(it, 1):
-                pending.append(pool.submit(fn, x))
-            yield result
-    finally:
-        for fut in pending:
-            fut.cancel()
 
 
 class DeltaCellsDataset:
@@ -126,7 +109,7 @@ class DeltaCellsDataset:
         when it is made, when it is unpickled, and in a process forked from one that has it (see ``_reset_after_fork``)."""
         _DATASETS.add(self)
         self._limits = self.manifest.limits
-        self._starts = np.concatenate([[0], self._limits[:-1]]).astype(np.int64)
+        self._starts = self.manifest.starts
         self._lock = threading.RLock()  # guards the caches; never held by the fetch threads
         self._stats_lock = threading.Lock()
         self._tiles: OrderedDict[int, Future] = OrderedDict()  # compressed + parsed tiles (futures)
@@ -441,7 +424,7 @@ class DeltaCellsDataset:
                 cached[t] = fut.result().indptr
             else:
                 missing.append(t)
-        read = _ordered_map(self._io(), self._read_indptr, missing, window=max(8, 4 * self.io_threads))
+        read = ordered_map(self._io(), self._read_indptr, missing, window=max(8, 4 * self.io_threads))
         for t in tiles:
             yield cached[t] if t in cached else next(read)
 
@@ -534,16 +517,8 @@ class DeltaCellsDataset:
         for attempt in (1, 2):
             local, lens, out_indptr = self._stream_layout(idx, tile_ids, tiles, sels)
             nnz = int(out_indptr[-1])
-            if out_indices is None:
-                oi = np.empty(nnz, dtype=np.int32)
-            else:
-                _check_out(out_indices, "out_indices", nnz, np.dtype(np.int32))
-                oi = out_indices
-            if out_values is None:
-                ov = np.empty(nnz, dtype=vdt)
-            else:
-                _check_out(out_values, "out_values", nnz, vdt)
-                ov = out_values
+            oi = _out_buffer(out_indices, "out_indices", nnz, np.dtype(np.int32))
+            ov = _out_buffer(out_values, "out_values", nnz, vdt)
             try:
                 self._stream_gather(tiles, sels, local, lens, out_indptr, oi, ov)
             except _StaleLayout as e:
@@ -614,14 +589,8 @@ class DeltaCellsDataset:
                 return self._get_batch_streaming(idx, tile_ids, vdt, out_indices, out_values)
             tile_ids, order, tiles, local, out_indptr = self._layout(idx, tile_ids, order)
             nnz = int(out_indptr[-1])
-            if out_indices is None:
-                out_indices = np.empty(nnz, dtype=np.int32)
-            else:
-                _check_out(out_indices, "out_indices", nnz, np.dtype(np.int32))
-            if out_values is None:
-                out_values = np.empty(nnz, dtype=vdt)
-            else:
-                _check_out(out_values, "out_values", nnz, vdt)
+            out_indices = _out_buffer(out_indices, "out_indices", nnz, np.dtype(np.int32))
+            out_values = _out_buffer(out_values, "out_values", nnz, vdt)
             for t in order:
                 sel = np.nonzero(tile_ids == t)[0]
                 dec = self._decoded_tile(t, tiles[t])

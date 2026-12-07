@@ -228,22 +228,23 @@ class ThrottledBackend(Backend):
         self.inner, self.latency_s, self.bandwidth = inner, latency_s, bandwidth_bytes_per_s
         self.ranged_reads = inner.ranged_reads
 
-    def read(self, name: str):
-        t0 = time.perf_counter()
-        data = self.inner.read(name)
-        delay = self.latency_s + (len(data) / self.bandwidth if self.bandwidth else 0.0)
+    def _wait(self, t0: float, nbytes: int) -> None:
+        """Sleep until the read that started at ``t0`` (``time.perf_counter``) and returned ``nbytes`` has taken its delay."""
+        delay = self.latency_s + (nbytes / self.bandwidth if self.bandwidth else 0.0)
         remaining = delay - (time.perf_counter() - t0)
         if remaining > 0:
             time.sleep(remaining)
+
+    def read(self, name: str):
+        t0 = time.perf_counter()
+        data = self.inner.read(name)
+        self._wait(t0, len(data))
         return data
 
     def read_range(self, name: str, offset: int, length: int) -> bytes:
         t0 = time.perf_counter()
         data = self.inner.read_range(name, offset, length)
-        delay = self.latency_s + (len(data) / self.bandwidth if self.bandwidth else 0.0)
-        remaining = delay - (time.perf_counter() - t0)
-        if remaining > 0:
-            time.sleep(remaining)
+        self._wait(t0, len(data))
         return data
 
     def size(self, name: str) -> int:

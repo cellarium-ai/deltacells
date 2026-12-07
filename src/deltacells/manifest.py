@@ -61,6 +61,11 @@ class Manifest:
         """Cumulative cell counts: ``limits[i]`` is one past the last global cell index of tile ``i``."""
         return np.cumsum(np.asarray(self.tile_cells, dtype=np.int64))
 
+    @property
+    def starts(self) -> np.ndarray:
+        """``starts[i]`` is the first global cell index of tile ``i`` (int64). Computed on every access: cache it."""
+        return np.concatenate([[0], self.limits[:-1]]).astype(np.int64)
+
     @staticmethod
     def tile_name(i: int) -> str:
         return TILE_PATTERN.format(i)
