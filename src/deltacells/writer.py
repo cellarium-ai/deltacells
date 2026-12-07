@@ -259,7 +259,8 @@ class DatasetWriter:
     """Write a dataset directory tile by tile (``tiles/tile_000000.dct``, ... and ``manifest.json``).
 
     Args:
-        root: Output directory, or a remote prefix such as ``gs://bucket/prefix``. For a remote output everything is written to
+        root: Output directory, or a remote prefix such as ``gs://bucket/prefix`` or ``s3://bucket/prefix`` (any URL that
+            fsspec supports). For a remote output everything is written to
             a local scratch directory (``scratch_dir``) and each file is uploaded as soon as it is finished and then deleted,
             so the scratch space needed is only a few tiles, not the dataset; the manifest is uploaded last.
         n_genes: Number of genes (columns).
@@ -280,6 +281,7 @@ class DatasetWriter:
         inputs: Paths of the files the dataset is made from. Raises if one is inside ``root``, which ``overwrite`` would
             delete.
         scratch_dir: For a remote ``root``, where to make the local scratch directory (default: the system temp directory).
+        storage_options: Options of the fsspec filesystem of a remote ``root`` (see :func:`deltacells.sink.get_filesystem`).
         filesystem: An fsspec filesystem to use for a remote ``root`` instead of the default for its protocol (for testing).
         upload_threads: Files uploaded at the same time to a remote ``root``.
 
@@ -308,6 +310,7 @@ class DatasetWriter:
         overwrite: bool = False,
         inputs: Sequence[str] = (),
         scratch_dir: str | None = None,
+        storage_options: dict | None = None,
         filesystem: Any = None,
         upload_threads: int = 8,
     ) -> None:
@@ -332,7 +335,7 @@ class DatasetWriter:
             raise ValueError("obs_tiles_per_file must be at least 1")
 
         self.output = root
-        self._sink = open_sink(root, filesystem)
+        self._sink = open_sink(root, filesystem, storage_options)
         self._sink.check(overwrite, list(inputs))
         self._sink.probe()  # before anything is deleted: if the output cannot be written, what is there stays
         self._sink.prepare(overwrite, list(inputs))

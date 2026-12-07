@@ -3,10 +3,14 @@
 
 """
 End-to-end DataLoader throughput: tile fetch (optionally throttled to emulate a remote store) -> decode -> shuffled batches in shared
-memory -> main process. Uses the reference loader in ``examples/``.
+memory -> main process. Uses the reference loader in ``examples/``, as ``make test-dataloader`` does.
 
     python benchmarks/bench_pipeline.py DATASET --workers 0,1,2,4
     python benchmarks/bench_pipeline.py DATASET --workers 2 --bandwidth-mbps 150 --latency-ms 50   # emulate ~150 MB/s per connection
+    python benchmarks/bench_pipeline.py s3://bucket/prefix --workers 4   # a real store (gs://, s3://, any URL fsspec supports)
+
+DATASET is anything :func:`deltacells.open_dataset` takes. Options of an fsspec filesystem are set with fsspec's environment
+variables (``FSSPEC_S3_REQUESTER_PAYS=true``, ...).
 
 Reports cells per second after a warm-up period and, for the main process, the time spent waiting for the next batch.
 """
@@ -23,11 +27,11 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples"))
 from reference_loader import TileShuffleDataset, to_torch_csr  # noqa: E402
 
-from deltacells import Backend, DeltaCellsDataset, LocalBackend, ThrottledBackend  # noqa: E402
+from deltacells import Backend, DeltaCellsDataset, ThrottledBackend, open_backend  # noqa: E402
 
 
 def run(args, workers: int) -> None:
-    backend: Backend = LocalBackend(args.dataset)
+    backend: Backend = open_backend(args.dataset)
     if args.bandwidth_mbps or args.latency_ms:
         backend = ThrottledBackend(
             backend,
@@ -77,7 +81,9 @@ def run(args, workers: int) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("dataset")
+    parser.add_argument(
+        "dataset", help="A dataset directory, or a URL such as gs://bucket/prefix or s3://bucket/prefix."
+    )
     parser.add_argument("--workers", default="0,1,2")
     parser.add_argument("--batch-size", type=int, default=5000)
     parser.add_argument("--max-batches", type=int, default=30)

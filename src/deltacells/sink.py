@@ -1,7 +1,8 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Where a dataset is written: a local directory, or a remote prefix such as ``gs://bucket/prefix``.
+"""Where a dataset is written: a local directory, or a remote prefix such as ``gs://bucket/prefix`` or ``s3://bucket/prefix``
+(any storage that fsspec supports).
 
 A :class:`Sink` hides the difference, so that the writer has one code path: it writes every file to a local working
 directory and hands each finished file to the sink (a no-op for a local output, an upload for a remote one).
@@ -15,6 +16,17 @@ import tempfile
 import time
 from typing import Any
 
+from deltacells._remote import (
+    GCS_HINT,
+    check_protocol,
+    credentials_hint,
+    filesystem_options,
+    forget_credentials,
+    is_credential_error,
+    is_remote,
+    make_filesystem,
+    split_url,
+)
 from deltacells.manifest import GENE_ORDER_NAME, MANIFEST_NAME, OBS_SCHEMA_NAME, VAR_NAMES_NAME, VAR_TABLE_NAME
 
 # The files a dataset is made of (and the temporary names they are written under). Only these are ever deleted from an
@@ -30,57 +42,36 @@ _PROBE_NAME = (
     ".deltacells_write_test_{}"  # the file that :meth:`FsspecSink.probe` makes and deletes (also a "dataset file")
 )
 
-CREDENTIALS_HINT = (
-    "Check the credentials: for gs:// paths deltacells uses the Google Application Default Credentials, not the login of "
-    "gcloud or gsutil. On a Compute Engine VM these are the VM's service account by default, and its access scopes may allow "
-    "reading but not writing. Run `gcloud auth application-default login` to use your own account instead."
-)
+CREDENTIALS_HINT = GCS_HINT  # what to check when gs:// refuses the credentials; see credentials_hint for every protocol
 
 
-def is_remote(path: str) -> bool:
-    """Whether ``path`` is a URL (``gs://...``) rather than a local path."""
-    return "://" in path
-
-
-def split_url(url: str) -> tuple[str, str]:
-    """``("gs", "bucket/prefix")`` for ``gs://bucket/prefix``."""
-    protocol, _, path = url.partition("://")
-    return protocol, path
-
-
-def get_filesystem(url: str, filesystem: Any = None) -> Any:
-    """The fsspec filesystem for ``url`` (``filesystem`` if given, for testing). ``gs://`` needs ``gcsfs`` and uses the default credentials."""
+def get_filesystem(url: str, filesystem: Any = None, storage_options: dict | None = None) -> Any:
+    """The fsspec filesystem for ``url`` (``filesystem`` if given, for testing), made with ``storage_options`` and fsspec's
+    own configuration (the ``FSSPEC_<PROTOCOL>_<OPTION>`` environment variables). ``gs://`` needs ``gcsfs`` and uses the
+    Application Default Credentials; ``s3://`` needs ``s3fs`` and uses the default AWS credential chain (anonymous if
+    there are no credentials at all, see :func:`deltacells._remote.filesystem_options`)."""
     if filesystem is not None:
         return filesystem
-    try:
-        import fsspec
-    except ImportError as e:  # pragma: no cover
-        raise ImportError("remote paths need fsspec and gcsfs (pip install deltacells[gcs])") from e
-    return fsspec.filesystem(split_url(url)[0])
+    protocol = split_url(url)[0]
+    check_protocol(protocol)
+    options, _ = filesystem_options(protocol, storage_options)
+    return make_filesystem(protocol, options, cached=True)
 
 
-def _refused(e: Exception) -> bool:
-    """Whether ``e`` is the storage refusing the credentials (not authenticated or not authorized), which trying again does not
-    change. gcsfs raises an ``OSError`` whose message starts with ``Forbidden`` for a 403, and an ``HttpError`` with a ``code``
-    for the other statuses."""
-    if isinstance(e, PermissionError):
-        return True
-    return getattr(e, "code", None) in (401, 403) or (
-        isinstance(e, OSError) and str(e).startswith(("Forbidden", "Unauthorized"))
-    )
-
-
-def retry(fn, what: str, attempts: int = _UPLOAD_ATTEMPTS):
+def retry(fn, what: str, url: str, storage_options: dict | None = None, attempts: int = _UPLOAD_ATTEMPTS):
     """Call ``fn()``, trying again with a growing pause if it fails for a reason that may be temporary. A missing file and a
-    refusal of the credentials are not temporary: they are raised at once (the refusal as a ``PermissionError``)."""
+    refusal of the credentials are not temporary: they are raised at once, the refusal as a ``PermissionError`` that says what
+    to check for ``url``. After a refusal the credentials are looked up again on the next use of ``url``'s filesystem (made
+    with ``storage_options``), so a call made after renewing them works without restarting Python."""
     for attempt in range(attempts):
         try:
             return fn()
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
             raise  # not temporary
         except Exception as e:
-            if _refused(e):
-                raise PermissionError(f"{what} was refused: {e}\n{CREDENTIALS_HINT}") from e
+            if is_credential_error(e):
+                anonymous = forget_credentials(url, storage_options)
+                raise PermissionError(f"{what} was refused: {e}\n{credentials_hint(url, anonymous=anonymous)}") from e
             if attempt == attempts - 1:
                 raise OSError(f"{what} failed after {attempts} attempts: {e}") from e
             time.sleep(2**attempt)
@@ -196,9 +187,10 @@ class LocalSink(Sink):
 class FsspecSink(Sink):
     local = False
 
-    def __init__(self, url: str, filesystem: Any = None) -> None:
+    def __init__(self, url: str, filesystem: Any = None, storage_options: dict | None = None) -> None:
         self.url = url
-        self.fs = get_filesystem(url, filesystem)
+        self.storage_options = storage_options
+        self.fs = get_filesystem(url, filesystem, storage_options)
         self.root = self._norm(split_url(url)[1])
         if not self.root:
             raise ValueError(f"{url!r} has no bucket")
@@ -232,7 +224,12 @@ class FsspecSink(Sink):
             self.fs.rm([f"{self.root}/{n}" for n in ordered])
 
     def put(self, local_path: str, name: str) -> None:
-        retry(lambda: self.fs.put_file(local_path, f"{self.root}/{name}"), f"uploading {name} to {self.url}")
+        retry(
+            lambda: self.fs.put_file(local_path, f"{self.root}/{name}"),
+            f"uploading {name} to {self.url}",
+            self.url,
+            self.storage_options,
+        )
 
     def probe(self) -> None:
         """Upload a tiny file and delete it again, so that a missing permission is found now and not after the (long) scan of
@@ -244,7 +241,12 @@ class FsspecSink(Sink):
                 f.write(b"deltacells write test\n")
             self.put(local, name)
         try:
-            retry(lambda: self.fs.rm(f"{self.root}/{name}"), f"deleting {name} in {self.url}")
+            retry(
+                lambda: self.fs.rm(f"{self.root}/{name}"),
+                f"deleting {name} in {self.url}",
+                self.url,
+                self.storage_options,
+            )
         except FileNotFoundError:
             pass  # already gone
         except OSError as e:
@@ -254,6 +256,7 @@ class FsspecSink(Sink):
             ) from e
 
 
-def open_sink(output: str, filesystem: Any = None) -> Sink:
-    """The sink for ``output``: a local directory, or a remote prefix if it is a URL."""
-    return FsspecSink(output, filesystem) if is_remote(output) else LocalSink(output)
+def open_sink(output: str, filesystem: Any = None, storage_options: dict | None = None) -> Sink:
+    """The sink for ``output``: a local directory, or a remote prefix if it is a URL (whose filesystem is made with
+    ``storage_options``; they do not apply to a local directory)."""
+    return FsspecSink(output, filesystem, storage_options) if is_remote(output) else LocalSink(output)

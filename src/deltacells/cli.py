@@ -69,7 +69,7 @@ def _verify(args: argparse.Namespace) -> int:
 
 def _read_file_list(source: str) -> list[str]:
     """The paths in a text file (``-`` for stdin): one per line, blank lines and ``#`` comments skipped. A local path is
-    taken literally (it is not a glob pattern); a ``gs://`` path never is."""
+    taken literally (it is not a glob pattern); a remote URL (``gs://``, ``s3://``) never is."""
     with sys.stdin if source == "-" else open(source) as f:
         lines = [line.strip() for line in f]
     return [p if "://" in p else glob.escape(p) for p in lines if p and not p.startswith("#")]
@@ -154,21 +154,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--threads", type=int, default=1)
     p.set_defaults(func=_verify)
 
-    p = sub.add_parser("convert", help="Convert h5ad shards (any sizes) into a dataset of exact-size tiles.")
+    p = sub.add_parser(
+        "convert",
+        help="Convert h5ad shards (any sizes) into a dataset of exact-size tiles.",
+        description="Convert h5ad shards (any sizes) into a dataset of exact-size tiles. The inputs and the output can be "
+        "local or remote: gs:// (Google Application Default Credentials), s3:// (the default AWS credential chain, as for "
+        "the aws command) or any other URL that fsspec supports. Options of a remote filesystem are set with fsspec's "
+        "environment variables FSSPEC_<PROTOCOL>_<OPTION>, for example FSSPEC_S3_REQUESTER_PAYS=true.",
+    )
     p.add_argument(
         "--h5ad-glob", nargs="+", default=[],
-        help="One or more (quoted) glob patterns or paths. gs:// files are not globbed: list them with --file-list.",
+        help="One or more (quoted) glob patterns or paths. Remote URLs (gs://, s3://) are not globbed: list them with "
+        "--file-list.",
     )  # fmt: skip
     p.add_argument(
         "--file-list", default=None, metavar="FILE",
-        help="A text file with one h5ad path per line (local or gs://; '-' reads stdin; blank lines and lines starting "
-        "with # are skipped). Combines with --h5ad-glob. For a bucket: gcloud storage ls 'gs://bucket/prefix/*.h5ad' > files.txt",
+        help="A text file with one h5ad path per line (local, or a URL such as gs://... or s3://...; '-' reads stdin; "
+        "blank lines and lines starting with # are skipped). Combines with --h5ad-glob. For a bucket: "
+        "gcloud storage ls 'gs://bucket/prefix/*.h5ad' > files.txt, or "
+        "aws s3 ls s3://bucket/prefix/ | awk '{print \"s3://bucket/prefix/\"$4}' | grep '\\.h5ad$' > files.txt",
     )  # fmt: skip
     p.add_argument(
         "--keep-order", action="store_true",
         help="Keep the cells in the order of the given paths (default: the files are naturally sorted, so shard_2 < shard_10).",
     )  # fmt: skip
-    p.add_argument("--output", required=True, help="A directory, or gs://bucket/prefix.")
+    p.add_argument(
+        "--output", required=True, help="A directory, or a URL such as gs://bucket/prefix or s3://bucket/prefix."
+    )
     p.add_argument("--tile-size", type=int, default=10_000)
     p.add_argument("--no-sort-genes", action="store_true", help="Keep the source gene order.")
     p.add_argument("--chunks", type=int, default=8, help="Independently compressed chunks per tile.")
@@ -190,13 +202,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )  # fmt: skip
     p.add_argument(
         "--staging-dir", default=None,
-        help="Scratch directory for gs:// files (downloaded one at a time and deleted) and tiles waiting to be uploaded "
+        help="Scratch directory for remote input files (downloaded just before they are needed and deleted after) and "
+        "tiles waiting to be uploaded "
         "(default: the system temp directory).",
     )  # fmt: skip
     p.add_argument(
         "--scan-workers", type=int, default=None,
         help="Processes that read the metadata of the files in the first pass (default: about 1.5 per core, up to 24; "
-        "1: in this process, which is much slower for gs:// files).",
+        "1: in this process, which is much slower for remote files).",
     )  # fmt: skip
     p.add_argument(
         "--progress-interval", type=float, default=60.0,

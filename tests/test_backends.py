@@ -27,7 +27,7 @@ def test_open_backend_dispatch(tmp_path):
     assert isinstance(g, GCSBackend) and g.describe() == "gs://my-bucket/some/prefix"
     assert open_backend(g) is g
     with pytest.raises(ValueError, match="scheme"):
-        open_backend("s3://bucket/x")
+        open_backend("nosuch://bucket/x")
 
 
 class _FakeBlob:

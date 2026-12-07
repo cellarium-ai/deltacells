@@ -150,7 +150,8 @@ tiles.
 ## Limitations
 
 * Obs supports categorical, numeric, boolean and string columns. Exclude other types when converting.
-* The obs shard layout and localization are tested against local files and a throttled backend. The ranged reads used to localize
-  from a real Google Cloud Storage bucket (`GCSBackend.read_range`) have not been tested against a real bucket.
+* The obs shard layout and localization are tested against local files and a throttled backend, and for `s3://` against a local
+  S3 emulator (moto). The ranged reads used to localize from a real bucket (`GCSBackend.read_range`,
+  `FsspecBackend.read_range`) have not been tested against a real Google Cloud Storage or S3 bucket.
 * Within a tile the obs rows follow the cell order of the tile, so the metadata always lines up with the cells you read. There is
   no way to filter or query obs inside the dataset; read the columns you need and select in memory.

@@ -61,7 +61,8 @@ class DeltaCellsDataset:
     fetching and parsing overlaps with decoding and with the training step.
 
     Args:
-        uri: Dataset location: a local path, ``gs://bucket/prefix`` or a :class:`~deltacells.backends.Backend`.
+        uri: Dataset location: a local path, ``gs://bucket/prefix``, ``s3://bucket/prefix``, any other URL that fsspec
+            supports, or a :class:`~deltacells.backends.Backend` (see :func:`~deltacells.backends.open_backend`).
         max_cached_tiles: Decoded tiles kept in memory (each ~ 8 bytes per nonzero; ~0.4 GB for 10k deep cells).
         max_prefetch_tiles: Compressed tiles kept (or in flight) in the fetch cache.
         io_threads: Concurrent tile fetches.
@@ -70,6 +71,10 @@ class DeltaCellsDataset:
         verify: Check each tile's CRC32 when it is parsed (done on the fetch threads).
         cache_dir: Where localized obs columns are cached (default: ``$DELTACELLS_CACHE`` or ``~/.cache/deltacells``).
         obs_columns: Obs columns to make local right away (see :attr:`obs`); more can be added any time.
+        storage_options: Options of the fsspec filesystem, for a URL other than ``gs://`` (for example
+            ``{"requester_pays": True}`` for S3). fsspec's ``FSSPEC_<PROTOCOL>_<OPTION>`` environment variables apply too.
+            Credentials are never passed here: S3 uses the default AWS credential chain (see
+            :class:`~deltacells.backends.FsspecBackend`).
 
     The object is picklable (caches, threads and buffers are rebuilt lazily), so it can be passed to DataLoader workers. It is
     also safe to fork a process that has already read from it (DataLoader workers on Linux are forked): a forked process
@@ -89,10 +94,11 @@ class DeltaCellsDataset:
         verify: bool = False,
         cache_dir: str | None = None,
         obs_columns: Sequence[str] | None = None,
+        storage_options: dict | None = None,
     ) -> None:
         if max_cached_tiles < 1 or max_prefetch_tiles < 1 or io_threads < 1 or decode_threads < 1:
             raise ValueError("max_cached_tiles, max_prefetch_tiles, io_threads and decode_threads must be at least 1")
-        self.backend = open_backend(uri)
+        self.backend = open_backend(uri, storage_options)
         self.max_cached_tiles, self.max_prefetch_tiles = max_cached_tiles, max_prefetch_tiles
         self.io_threads, self.decode_threads, self.verify = io_threads, decode_threads, verify
         self.cache_dir = cache_dir
@@ -636,5 +642,6 @@ if hasattr(os, "register_at_fork"):  # not on Windows, where there is no fork
 
 
 def open_dataset(uri: str | Backend, **kwargs: Any) -> DeltaCellsDataset:
-    """Open a dataset directory / URI. See :class:`DeltaCellsDataset` for the options."""
+    """Open a dataset: a local directory, or a URL such as ``gs://bucket/prefix`` or ``s3://bucket/prefix``. See
+    :class:`DeltaCellsDataset` for the options."""
     return DeltaCellsDataset(uri, **kwargs)

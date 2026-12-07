@@ -21,6 +21,7 @@ torch = ["torch"]
 h5ad = ["anndata"]
 obs = ["pyarrow", "pandas"]
 gcs = ["google-cloud-storage", "fsspec", "gcsfs"]
+s3 = ["fsspec", "s3fs"]
 test = ["pytest", "mypy", "ruff"]
 docs = [
   "myst-parser",
@@ -28,7 +29,8 @@ docs = [
   "sphinx-book-theme",
   "sphinx-copybutton",
 ]
-dev = ["deltacells[docs,test,torch,h5ad,obs,gcs]"]
+# moto[server] is an S3 server for the tests of s3:// paths (skipped without it)
+dev = ["deltacells[docs,test,torch,h5ad,obs,gcs,s3]", "moto[server]"]
 
 [project.urls]
 Documentation = "https://cellarium-ai.github.io/deltacells/"
@@ -75,13 +77,17 @@ exclude = ["^benchmarks/bpcells_decode/build/"]  # BPCells checkout downloaded b
 # third-party packages that ship no type information (or are optional and may not be installed)
 module = [
   "anndata.*",
+  "aiobotocore.*",
+  "botocore.*",
   "bpcells.*",
   "fsspec.*",
   "google.*",
   "h5py.*",
+  "moto.*",
   "numcodecs.*",
   "pandas.*",
   "pyarrow.*",
+  "s3fs.*",
   "scipy.*",
   "tiledbsoma.*",
   "torch.*",

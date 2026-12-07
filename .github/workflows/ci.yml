@@ -90,12 +90,12 @@ jobs:
       if: runner.os == 'macOS'
       run: brew install zstd
     - name: Install dependencies
-      # CPU-only torch first, so that the (large) CUDA build is not pulled in; the extras are what the tests that
-      # would otherwise be skipped need
+      # CPU-only torch first, so that the (large) CUDA build is not pulled in; the extras (and moto, an S3 server for the
+      # tests of s3:// paths) are what the tests that would otherwise be skipped need
       run: |
         python -m pip install --upgrade pip
         pip install torch --index-url https://download.pytorch.org/whl/cpu
-        pip install .[test,torch,h5ad,obs,gcs]
+        pip install .[test,torch,h5ad,obs,gcs,s3] "moto[server]"
     - name: Test with pytest
       run: make test
     - name: Test dataloader example

@@ -22,9 +22,10 @@ import numpy as np
 import scipy.sparse as sp
 
 from deltacells._concurrency import ordered_map
+from deltacells._remote import is_remote
 from deltacells.manifest import DEFAULT_OBS_TILES_PER_FILE, Manifest
 from deltacells.progress import DEFAULT_INTERVAL, Progress, format_duration, say_flushed
-from deltacells.sink import is_remote, open_sink
+from deltacells.sink import open_sink
 from deltacells.staging import FileMeta, Stager, read_h5ad_meta
 from deltacells.writer import DEFAULT_CHUNKS, DEFAULT_LEVEL, DatasetWriter, write_tile_file
 
@@ -44,7 +45,7 @@ def resolve_files(patterns: Sequence[str] | str, sort: bool = True) -> list[str]
 
     With ``sort`` the files are naturally sorted. Without it the order of ``patterns`` is kept (the files matched by one
     pattern are still sorted), so an explicit list of paths gives the cells in the order of the list. A pattern that
-    matches nothing raises ``FileNotFoundError``. A remote file (``gs://bucket/file.h5ad``) is taken as it is, not as a
+    matches nothing raises ``FileNotFoundError``. A remote file (``gs://bucket/file.h5ad``, ``s3://bucket/file.h5ad``) is taken as it is, not as a
     pattern: remote files must be listed one by one (and are checked when they are read).
     """
     files: dict[str, None] = {}
@@ -74,10 +75,10 @@ def _cpu_count() -> int:
     return os.cpu_count() or 1  # pragma: no cover
 
 
-def _scan_job(job: tuple[str, bool, bool]) -> FileMeta:
+def _scan_job(job: tuple[str, bool, bool, dict | None]) -> FileMeta:
     """Read the metadata of one file, in a scan process (which makes its own filesystem for a remote file)."""
-    path, want_obs, want_var = job
-    return read_h5ad_meta(path, None, obs=want_obs, var=want_var)
+    path, want_obs, want_var, storage_options = job
+    return read_h5ad_meta(path, None, obs=want_obs, var=want_var, storage_options=storage_options)
 
 
 def _scan_processes(n_files: int, filesystem, scan_workers: int | None) -> int:
@@ -284,6 +285,7 @@ def convert_h5ad(
     obs_tiles_per_file: int = DEFAULT_OBS_TILES_PER_FILE,
     var: bool = True,
     staging_dir: str | None = None,
+    storage_options: dict | None = None,
     filesystem=None,
     scan_workers: int | None = None,
     progress_interval: float = DEFAULT_INTERVAL,
@@ -299,8 +301,12 @@ def convert_h5ad(
     ``sort_files=False``, which keeps the order of ``paths``. The cells are not shuffled: each tile holds consecutive cells, so files that are sorted by
     something (donor, tissue, ...) give tiles that are as homogeneous; shuffle the cells across the files first if that matters.
 
-    The h5ad files, and ``output``, can be in Google Cloud Storage (``gs://bucket/...``, with the default credentials; needs
-    ``gcsfs``, see ``deltacells[gcs]``). Remote files must be listed one by one (they are not globbed). Their metadata is read
+    The h5ad files, and ``output``, can be remote: in Google Cloud Storage (``gs://bucket/...``, with the Application Default
+    Credentials; needs ``deltacells[gcs]``), in AWS S3 (``s3://bucket/...``, with the default AWS credential chain, as for the
+    ``aws`` command; needs ``deltacells[s3]``), or anywhere else that fsspec supports. ``storage_options`` are the options of
+    their fsspec filesystems (credentials are never passed here); fsspec's ``FSSPEC_<PROTOCOL>_<OPTION>`` environment
+    variables apply too, for example ``FSSPEC_S3_REQUESTER_PAYS=true``. Remote files must be listed one by one (they are
+    not globbed). Their metadata is read
     with a few ranged reads each; for the tiles each file is downloaded in full to a scratch directory (``staging_dir``) just
     before it is needed and deleted after, so the scratch space needed is that of the files in use at the same time (roughly
     ``5 * workers`` files), not of all of them. A remote ``output`` is written the same way: each tile is uploaded when it is
@@ -338,8 +344,8 @@ def convert_h5ad(
             tile_size=tile_size, sort_genes=sort_genes, sort_files=sort_files, n_chunks=n_chunks, level=level,
             threads=threads, workers=workers, sort_genes_max_files=sort_genes_max_files, overwrite=overwrite,
             obs=obs, obs_names=obs_names, obs_exclude=obs_exclude, max_categories=max_categories,
-            obs_tiles_per_file=obs_tiles_per_file, var=var, staging_dir=staging_dir, filesystem=filesystem,
-            scan_workers=scan_workers, log=log,
+            obs_tiles_per_file=obs_tiles_per_file, var=var, staging_dir=staging_dir, storage_options=storage_options,
+            filesystem=filesystem, scan_workers=scan_workers, log=log,
         )  # fmt: skip
     finally:
         progress.close()  # the thread that prints the status lines must not outlive the conversion, whatever happened
@@ -367,6 +373,7 @@ def _convert_h5ad(
     obs_tiles_per_file: int,
     var: bool,
     staging_dir: str | None,
+    storage_options: dict | None,
     filesystem,
     scan_workers: int | None,
     log: Callable[[str], None] | None,
@@ -379,7 +386,7 @@ def _convert_h5ad(
         raise ValueError("sort_genes_max_files must be at least 1 (or None for all the files)")
     files = resolve_files(paths, sort=sort_files)
     say(f"{len(files):,} files: {files[0]} ... {files[-1]}")
-    sink = open_sink(output, filesystem)
+    sink = open_sink(output, filesystem, storage_options)
     replaced = sink.check(overwrite, files)  # now, so that a mistake does not cost a slow scan
     say(
         f"the output {output} has a dataset of {len(replaced)} files, which will be deleted when the scan is done"
@@ -406,11 +413,13 @@ def _convert_h5ad(
         items: Iterable[Any]
         if scan_processes:
             pool: Executor = ProcessPoolExecutor(scan_processes, mp_context=multiprocessing.get_context("spawn"))
-            jobs = [(files[k], obs, k == 0) for k in range(len(files))]  # the gene table comes from the first file
+            jobs = [
+                (files[k], obs, k == 0, storage_options) for k in range(len(files))
+            ]  # the gene table comes from the first file
             fn, items, window = _scan_job, jobs, 2 * scan_processes
         else:
             pool = ThreadPoolExecutor(scan_threads)
-            fn = lambda k: read_h5ad_meta(files[k], filesystem, obs=obs, var=k == 0)  # noqa: E731
+            fn = lambda k: read_h5ad_meta(files[k], filesystem, obs=obs, var=k == 0, storage_options=storage_options)  # noqa: E731
             items, window = range(len(files)), 2 * scan_threads
         try:
             for k, meta in enumerate(ordered_map(pool, fn, items, window)):
@@ -484,6 +493,7 @@ def _convert_h5ad(
             scratch_dir=staging_dir,
             sizes=[state["sizes"][k] for k in used],
             filesystem=filesystem,
+            storage_options=storage_options,
         ) as sampled:
             totals = _gene_totals(
                 sampled, [n_obs[k] for k in used], n_genes, tile_size, workers, on_file=progress.advance
@@ -508,7 +518,7 @@ def _convert_h5ad(
         output, n_genes=n_genes, tile_size=tile_size, gene_order=gene_order, var_names=list(var_names),
         var=state["var"] if var else None, obs_schema=schema, obs_tiles_per_file=obs_tiles_per_file,
         n_chunks=n_chunks, level=level, threads=threads, metadata=metadata, overwrite=overwrite,
-        inputs=files, scratch_dir=staging_dir, filesystem=filesystem,
+        inputs=files, scratch_dir=staging_dir, filesystem=filesystem, storage_options=storage_options,
     )  # fmt: skip
 
     offsets = [0, *accumulate(n_obs)]
@@ -520,7 +530,14 @@ def _convert_h5ad(
         for k in ks:
             uses[k] += 1
     ahead = max(2, workers)  # files that are downloaded before they are needed
-    stager = Stager(files, uses, scratch_dir=staging_dir, sizes=state["sizes"], filesystem=filesystem)
+    stager = Stager(
+        files,
+        uses,
+        scratch_dir=staging_dir,
+        sizes=state["sizes"],
+        filesystem=filesystem,
+        storage_options=storage_options,
+    )
     if stager.scratch is not None:
         sizes = [s for s in state["sizes"] if s]
         if sizes:
