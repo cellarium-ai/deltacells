@@ -1,13 +1,15 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import struct
+
 import numpy as np
 import pytest
 from conftest import make_counts
 
 import deltacells
 from deltacells import FormatError, Tile, encode_tile
-from deltacells.format import CHUNK_ENTRY_SIZE, HEADER_SIZE, MAGIC, parse_tile_info
+from deltacells.format import CHUNK_ENTRY_SIZE, HEADER_SIZE, MAGIC, ChunkInfo, pack_chunk, parse_tile_info
 from deltacells.reader import read_tile_prefix_indptr
 
 
@@ -185,6 +187,19 @@ def test_prefix_indptr_matches_tile(blob):
     prefix = blob[: info.indptr_off + 8 * (info.n_cells + 1)]
     indptr = read_tile_prefix_indptr(prefix, n_cells=info.n_cells, n_genes=info.n_genes, size=len(blob))
     assert indptr.dtype == np.int64 and np.array_equal(indptr, Tile(blob).indptr)
+
+
+def test_chunk_entry_field_order():
+    """The fields of ``ChunkInfo`` are in the on-disk order of a chunk-table entry (``pack_chunk`` relies on it)."""
+    names = ["cell_lo", "cell_hi", "nnz_lo", "nnz_hi", "gaps_off", "gaps_len", "vals_off", "vals_len"]
+    names += ["vexc_off", "vexc_len", "gexc_off", "gexc_len"]
+    c = ChunkInfo(*range(1, 13))
+    raw = pack_chunk(c)
+    assert len(raw) == CHUNK_ENTRY_SIZE
+    assert struct.unpack("<12Q", raw) == tuple(range(1, 13))
+    assert [getattr(c, n) for n in names] == list(range(1, 13))
+    assert c.nnz == 4 - 3
+    assert ChunkInfo(0, 1, 0, 5, 8, 4, 16, 4)[8:] == (0, 0, 0, 0)  # no exception frames by default
 
 
 def test_public_names():

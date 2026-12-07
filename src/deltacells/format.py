@@ -18,6 +18,7 @@ import struct
 import sys
 import zlib
 from dataclasses import dataclass
+from typing import NamedTuple
 
 MAGIC = b"DELTACEL"
 VERSION = 2
@@ -51,8 +52,14 @@ class FormatError(ValueError):
     """The blob is not a valid deltacells tile (wrong magic/version, truncated, inconsistent tables, ...)."""
 
 
-@dataclass(frozen=True)
-class ChunkInfo:
+class ChunkInfo(NamedTuple):
+    """One entry of the chunk table. The fields are in the order of the entry on disk (see ``_CHUNK``), so that
+    ``_CHUNK.pack(*chunk)`` writes it and ``ChunkInfo._make(_CHUNK.unpack_from(...))`` reads it.
+
+    A ``NamedTuple`` rather than a frozen dataclass: it is just as immutable, and about five times faster to build (a frozen
+    dataclass sets each field through ``object.__setattr__``), which is most of the cost of parsing a tile.
+    """
+
     cell_lo: int
     cell_hi: int
     nnz_lo: int
@@ -108,20 +115,7 @@ def pack_header(
 
 
 def pack_chunk(chunk: ChunkInfo) -> bytes:
-    return _CHUNK.pack(
-        chunk.cell_lo,
-        chunk.cell_hi,
-        chunk.nnz_lo,
-        chunk.nnz_hi,
-        chunk.gaps_off,
-        chunk.gaps_len,
-        chunk.vals_off,
-        chunk.vals_len,
-        chunk.vexc_off,
-        chunk.vexc_len,
-        chunk.gexc_off,
-        chunk.gexc_len,
-    )
+    return _CHUNK.pack(*chunk)
 
 
 def byte_view(buf) -> memoryview:
@@ -153,7 +147,7 @@ def _read_chunks(
     chunks = []
     cell, pos = 0, 0
     for i in range(n_chunks):
-        c = ChunkInfo(*_CHUNK.unpack_from(mv, HEADER_SIZE + i * CHUNK_ENTRY_SIZE))
+        c = ChunkInfo._make(_CHUNK.unpack_from(mv, HEADER_SIZE + i * CHUNK_ENTRY_SIZE))
         if c.cell_lo != cell or c.cell_hi < c.cell_lo or c.nnz_lo != pos or c.nnz_hi < c.nnz_lo:
             raise FormatError(f"chunk {i} is not contiguous with the previous chunk")
         if streams_within is not None:
