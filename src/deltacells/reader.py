@@ -28,10 +28,15 @@ if TYPE_CHECKING:  # pragma: no cover
     import torch
 
 
+# made once: building a dtype costs ~90 ns, which shows in the fixed cost of a call such as ``get_batch``
+_INT32 = np.dtype(np.int32)
+_FLOAT32 = np.dtype(np.float32)
+
+
 def as_values_dtype(dtype: Any) -> np.dtype:
     """Normalize a requested value dtype; only int32 (raw counts) and float32 are supported."""
     dt = np.dtype(dtype)
-    if dt not in (np.dtype(np.int32), np.dtype(np.float32)):
+    if dt not in (_INT32, _FLOAT32):
         raise ValueError(f"values dtype must be int32 or float32, got {dt}")
     return dt
 
@@ -155,7 +160,7 @@ class DecodedTile:
         vdt = as_values_dtype(values_dtype)
         out_indptr = row_offsets(self.indptr, rows)
         nnz = int(out_indptr[-1])
-        out_indices = _out_buffer(out_indices, "out_indices", nnz, np.dtype(np.int32))
+        out_indices = _out_buffer(out_indices, "out_indices", nnz, _INT32)
         out_values = _out_buffer(out_values, "out_values", nnz, vdt)
         gather_into(self.indptr, self.indices, self.values, rows, out_indptr[:-1].copy(), out_indices, out_values)
         return SparseBatch(out_indptr, out_indices[:nnz], out_values[:nnz], self.n_genes)
@@ -246,7 +251,7 @@ class Tile:
         """
         info = self.info
         vdt = as_values_dtype(values)
-        out_indices = _out_buffer(out_indices, "out_indices", info.nnz, np.dtype(np.int32))
+        out_indices = _out_buffer(out_indices, "out_indices", info.nnz, _INT32)
         out_values = _out_buffer(out_values, "out_values", info.nnz, vdt)
         if info.nnz == 0:
             return DecodedTile(self.indptr, out_indices[:0], out_values[:0], info.n_genes)
@@ -257,7 +262,7 @@ class Tile:
             scratch = np.empty(need, dtype=np.uint8)
         elif scratch.dtype != np.uint8 or len(scratch) < need or not scratch.flags.writeable:
             raise ValueError(f"scratch must be a writable uint8 array of at least {need} bytes")
-        to_float = vdt == np.dtype(np.float32)
+        to_float = vdt == _FLOAT32
         per_thread = info.scratch_nbytes
 
         def run(t: int) -> None:

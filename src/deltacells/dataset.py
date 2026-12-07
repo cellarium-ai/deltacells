@@ -24,6 +24,7 @@ from deltacells.backends import Backend, open_backend
 from deltacells.format import CHUNK_ENTRY_SIZE, HEADER_SIZE, FormatError
 from deltacells.manifest import GENE_ORDER_NAME, MANIFEST_NAME, VAR_NAMES_NAME, Manifest
 from deltacells.reader import (
+    _INT32,
     DecodedTile,
     SparseBatch,
     Tile,
@@ -517,7 +518,7 @@ class DeltaCellsDataset:
         for attempt in (1, 2):
             local, lens, out_indptr = self._stream_layout(idx, tile_ids, tiles, sels)
             nnz = int(out_indptr[-1])
-            oi = _out_buffer(out_indices, "out_indices", nnz, np.dtype(np.int32))
+            oi = _out_buffer(out_indices, "out_indices", nnz, _INT32)
             ov = _out_buffer(out_values, "out_values", nnz, vdt)
             try:
                 self._stream_gather(tiles, sels, local, lens, out_indptr, oi, ov)
@@ -589,7 +590,7 @@ class DeltaCellsDataset:
                 return self._get_batch_streaming(idx, tile_ids, vdt, out_indices, out_values)
             tile_ids, order, tiles, local, out_indptr = self._layout(idx, tile_ids, order)
             nnz = int(out_indptr[-1])
-            out_indices = _out_buffer(out_indices, "out_indices", nnz, np.dtype(np.int32))
+            out_indices = _out_buffer(out_indices, "out_indices", nnz, _INT32)
             out_values = _out_buffer(out_values, "out_values", nnz, vdt)
             for t in order:
                 sel = np.nonzero(tile_ids == t)[0]
