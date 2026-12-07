@@ -35,8 +35,8 @@ The [benchmarks page](https://cellarium-ai.github.io/deltacells/benchmarks.html)
 throughput, and how to reproduce all of it.
 
 **Status: alpha.** CI runs on Linux x86-64 (Python 3.10 to 3.13) and macOS arm64 (Python 3.12). Reading tiles from Google Cloud
-Storage and converting h5ad files from and to a bucket have been exercised against real buckets. See
-[Limitations](#limitations).
+Storage and converting h5ad files from and to a bucket have been exercised against real buckets. AWS S3 (`s3://`) has been
+tested only against a local S3 emulator (moto), not yet against real buckets. See [Limitations](#limitations).
 
 ## Install
 
@@ -46,7 +46,7 @@ pip install deltacells
 
 Prebuilt wheels are available for Linux (x86-64 and aarch64) and macOS (arm64) on Python 3.10 to 3.13. On other platforms, pip
 builds the package from source, which needs a C compiler and libzstd. Optional extras: `h5ad` (to convert h5ad files), `obs` (cell
-metadata), `torch` and `gcs` (`gs://` paths). For example, `pip install "deltacells[h5ad,obs,gcs]"`. See the
+metadata), `torch`, `gcs` (`gs://` paths) and `s3` (`s3://` paths). For example, `pip install "deltacells[h5ad,obs,gcs]"`. See the
 [install page](https://cellarium-ai.github.io/deltacells/install.html).
 
 ## Quick start
@@ -59,9 +59,10 @@ deltacells info /data/my_dataset
 deltacells verify /data/my_dataset          # checks the CRC of every tile and decodes it
 ```
 
-The input and the output can also be `gs://` paths. All files must have the same genes, and `X` must hold raw integer counts.
-The [conversion page](https://cellarium-ai.github.io/deltacells/convert.html) covers the options, Google Cloud Storage, disk
-space and safety.
+The input and the output can also be remote: `gs://` or `s3://` paths, or any other URL that fsspec supports. All files must
+have the same genes, and `X` must hold raw integer counts. The
+[conversion page](https://cellarium-ai.github.io/deltacells/convert.html) covers the options, cloud storage and its credentials,
+disk space and safety.
 
 Read it:
 
@@ -69,7 +70,7 @@ Read it:
 import numpy as np
 from deltacells import open_dataset
 
-ds = open_dataset("/data/my_dataset")  # or "gs://bucket/prefix"
+ds = open_dataset("/data/my_dataset")  # or "gs://bucket/prefix", "s3://bucket/prefix"
 ds.n_cells, ds.n_genes, ds.limits  # limits: cumulative number of cells per tile
 batch = ds.get_batch(np.array([5, 99_000, 12]))  # any global cell indices, in any order; returns a CSR SparseBatch
 batch.indptr, batch.indices, batch.values  # int64, int32, float32 numpy arrays
@@ -94,8 +95,8 @@ For single tiles there is a lower-level interface: `encode_tile(matrix) -> bytes
 ## Documentation
 
 * [Install](https://cellarium-ai.github.io/deltacells/install.html): wheels, extras, building from source.
-* [Converting h5ad files](https://cellarium-ai.github.io/deltacells/convert.html): `deltacells convert` for local and
-  `gs://` data.
+* [Converting h5ad files](https://cellarium-ai.github.io/deltacells/convert.html): `deltacells convert` for local, `gs://`
+  and `s3://` data.
 * [Using a dataset in a PyTorch DataLoader](https://cellarium-ai.github.io/deltacells/dataloader.html): a worked example, and the
   pointer to [cellarium-ml](https://github.com/cellarium-ai/cellarium-ml) for a full PyTorch Lightning setup.
 * [Cell metadata (obs) and genes (var)](https://cellarium-ai.github.io/deltacells/obs.html): what is stored, how to read it in
@@ -134,8 +135,8 @@ cached, and what it costs.
 * **Platforms.** Linux and macOS, little-endian hosts only. CI covers Linux x86-64 (Python 3.10 to 3.13) and macOS arm64
   (Python 3.12). Windows is not supported.
 * **Obs needs `pyarrow` and `pandas`.** Categorical, numeric, boolean and string columns are supported; exclude others, such as
-  datetimes. The ranged reads used to fetch obs from a bucket (`GCSBackend.read_range`) have not been tested against a real
-  bucket. The local obs cache is uncompressed Arrow, several times the size of the stored parquet for small-integer columns.
+  datetimes. The ranged reads used to fetch obs from a bucket (`GCSBackend.read_range`, `FsspecBackend.read_range`) have not
+  been tested against a real bucket (those of `s3://` only against moto). The local obs cache is uncompressed Arrow, several times the size of the stored parquet for small-integer columns.
 * **Concurrent `get_batch` calls** on one dataset object, from several threads, are serialized by a lock (use one dataset object
   per worker process).
 * **Gene order depends on the files sampled for it** (up to `--sort-genes-max-files`, spread evenly over the inputs). The same

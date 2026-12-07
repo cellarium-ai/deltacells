@@ -1,7 +1,7 @@
 # Converting h5ad files
 
 `deltacells convert` turns any number of h5ad files into one deltacells dataset. The files can be any size, and local or in
-Google Cloud Storage. The converter sorts the genes, re-chunks the cells into tiles of exactly the same size, compresses them, and
+cloud storage (Google Cloud Storage, AWS S3, or anything else that fsspec supports). The converter sorts the genes, re-chunks the cells into tiles of exactly the same size, compresses them, and
 stores the cell metadata (obs) and the gene table (var) alongside.
 
 It needs the `h5ad` and `obs` extras (`pip install "deltacells[h5ad,obs]"`; see [Install](install.md)).
@@ -94,6 +94,36 @@ workers on a 16-vCPU VM took on the order of 11 hours at the default level. Use 
 **A note for scripts.** The converter starts worker processes with `spawn`, so a Python script that calls
 `deltacells.convert.convert_h5ad` needs the usual `if __name__ == "__main__":` guard. The `deltacells` command does not.
 
+## Converting from and to AWS S3
+
+Install the extra (`pip install "deltacells[s3]"`), and give `s3://` paths for the inputs, the output, or both. As with
+`gs://`, list the input files into a file first:
+
+```bash
+aws s3 ls s3://my-bucket/h5ad/ | awk '{print "s3://my-bucket/h5ad/"$4}' | grep '\.h5ad$' > files.txt
+deltacells convert --file-list files.txt \
+    --output s3://my-bucket/deltacells/my_dataset \
+    --staging-dir /mnt/scratch --workers 12
+```
+
+**Credentials.** deltacells uses the default AWS credential chain, the same as the `aws` command: the `AWS_*` environment
+variables, then `~/.aws/config` and `~/.aws/credentials` for the profile `AWS_PROFILE` (or `default`), then the machine's role.
+So if `aws s3 ls` works, so does deltacells. If you use `aws --profile NAME`, set `AWS_PROFILE=NAME`. If the credentials expire
+(for example an SSO session), renew them with `aws sso login` and run the command again. When no credentials are found at all,
+requests are made anonymously, which can read public buckets but not write.
+
+**Requester-pays buckets.** Set `FSSPEC_S3_REQUESTER_PAYS=true` to read them (you pay for the transfer).
+
+Disk space, time and the write test before the scan are as for Google Cloud Storage above.
+
+## Other storage and storage options
+
+Any other URL that [fsspec](https://filesystem-spec.readthedocs.io) supports works the same way, once its implementation is
+installed (for example `abfs://` with `adlfs`). Options of a remote filesystem are set without code with fsspec's
+environment variables, `FSSPEC_<PROTOCOL>_<OPTION>` (for example `FSSPEC_S3_REQUESTER_PAYS=true` or
+`FSSPEC_S3_ENDPOINT_URL=...`), or from Python with `storage_options` (below). deltacells never takes credentials as arguments:
+they come from the storage's usual configuration.
+
 ## Progress and safety
 
 While it runs, the converter prints one line when each phase starts and ends, and every `--progress-interval` seconds (60 by
@@ -113,4 +143,7 @@ default) a progress line with the speed and an estimate of the time left.
 from deltacells.convert import convert_h5ad
 
 convert_h5ad(["shard_0.h5ad", "shard_1.h5ad"], "my_dataset", tile_size=10_000)
+
+# remote inputs or output, with options for their fsspec filesystem (not credentials)
+convert_h5ad(paths, "s3://my-bucket/deltacells/my_dataset", storage_options={"requester_pays": True})
 ```

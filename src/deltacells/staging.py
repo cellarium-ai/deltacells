@@ -1,7 +1,7 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Reading h5ad files that may be remote (``gs://...``).
+"""Reading h5ad files that may be remote (``gs://...``, ``s3://...``, or any other URL that fsspec supports).
 
 * :func:`read_h5ad_meta` reads what the conversion needs to know about a file (``obs``, ``var``, the shape of ``X``) without
   reading ``X``: from a remote file this takes a handful of large ranged reads.
@@ -23,7 +23,8 @@ from typing import Any
 
 import numpy as np
 
-from deltacells.sink import get_filesystem, is_remote, retry, split_url
+from deltacells._remote import is_remote, split_url
+from deltacells.sink import get_filesystem, retry
 
 # Block size of the cache of a remote file: the metadata of an h5ad file is read with a few requests of this size (with the
 # 64 KB that fsspec uses by default it takes about a hundred requests per file, which is 10 times slower).
@@ -39,8 +40,9 @@ def _read_elem(group: Any) -> Any:
 
 
 @contextlib.contextmanager
-def open_h5(path: str, fs: Any = None):
-    """An open ``h5py.File`` for a local path, or for a remote URL through its (fsspec) filesystem ``fs``."""
+def open_h5(path: str, fs: Any = None, storage_options: dict | None = None):
+    """An open ``h5py.File`` for a local path, or for a remote URL through its fsspec filesystem (``fs``, or the one made
+    with ``storage_options``)."""
     import h5py
 
     if not is_remote(path):
@@ -49,7 +51,7 @@ def open_h5(path: str, fs: Any = None):
         with h5py.File(path, "r") as f:
             yield f
         return
-    fs = get_filesystem(path, fs)
+    fs = get_filesystem(path, fs, storage_options)
     with fs.open(split_url(path)[1], "rb", block_size=BLOCK_SIZE, cache_type="blockcache") as fileobj:
         with h5py.File(fileobj, "r") as f:
             yield f
@@ -109,13 +111,16 @@ class FileMeta:
     var: Any = None  # pandas.DataFrame
 
 
-def read_h5ad_meta(path: str, fs: Any = None, *, obs: bool = True, var: bool = False) -> FileMeta:
+def read_h5ad_meta(
+    path: str, fs: Any = None, *, obs: bool = True, var: bool = False, storage_options: dict | None = None
+) -> FileMeta:
     """Read the ``var_names``, the number of cells and (if asked) the ``obs`` and the whole ``var`` of an h5ad file, which
-    can be local or remote, without reading ``X``."""
+    can be local or remote (read through ``fs``, or the filesystem made with ``storage_options``), without reading ``X``."""
     size = None
     if is_remote(path):
-        fs = get_filesystem(path, fs)
-        size = int(fs.info(split_url(path)[1])["size"])
+        fs = get_filesystem(path, fs, storage_options)
+        info = retry(lambda: fs.info(split_url(path)[1]), f"reading {path}", path, storage_options)
+        size = int(info["size"])
     with open_h5(path, fs) as f:
         if "X" not in f:
             raise ValueError(f"{path} has no X")
@@ -152,6 +157,7 @@ class Stager:
         scratch_dir: Where to make the scratch directory (default: the system temp directory).
         sizes: The sizes of the remote files, to check the downloads (``None`` or missing: not checked).
         filesystem: An fsspec filesystem to use instead of the default for the protocol (for testing).
+        storage_options: Options of the filesystems of the remote files (see :func:`deltacells.sink.get_filesystem`).
         threads: Downloads at the same time.
     """
 
@@ -163,12 +169,14 @@ class Stager:
         scratch_dir: str | None = None,
         sizes: Sequence[int | None] | None = None,
         filesystem: Any = None,
+        storage_options: dict | None = None,
         threads: int = 8,
     ) -> None:
         self.files = list(files)
         self._uses = list(uses)
         self._sizes = list(sizes) if sizes is not None else [None] * len(self.files)
         self._filesystem = filesystem
+        self._storage_options = storage_options
         self._remote = [is_remote(f) for f in self.files]
         self._futures: dict[int, Future] = {}
         self._released: set[int] = set()
@@ -199,7 +207,7 @@ class Stager:
     def _download(self, k: int) -> str:
         assert self._scratch is not None
         url, dest = self.files[k], os.path.join(self._scratch, f"{k:07d}.h5ad")
-        fs = get_filesystem(url, self._filesystem)
+        fs = get_filesystem(url, self._filesystem, self._storage_options)
 
         def fetch() -> None:
             tmp = dest + ".part"
@@ -213,7 +221,7 @@ class Stager:
                 if os.path.exists(tmp):
                     os.remove(tmp)
 
-        retry(fetch, f"downloading {url}")
+        retry(fetch, f"downloading {url}", url, self._storage_options)
         return dest
 
     def _request(self, k: int) -> None:

@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import random
+import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
@@ -16,9 +17,19 @@ from typing import Any
 
 import numpy as np
 
+from deltacells._remote import (
+    check_protocol,
+    credentials_hint,
+    filesystem_options,
+    is_credential_error,
+    make_filesystem,
+    split_url,
+)
+
 logger = logging.getLogger(__name__)
 
-_GCS_BACKENDS: weakref.WeakSet[GCSBackend] = weakref.WeakSet()  # the live ones, to reset in a forked process
+# The live backends that hold a client or filesystem, to reset in a forked process (see ``_reset_backends_after_fork``).
+_RESET_AFTER_FORK: weakref.WeakSet[GCSBackend | FsspecBackend] = weakref.WeakSet()
 
 
 class Backend(ABC):
@@ -130,7 +141,7 @@ class GCSBackend(Backend):
         self._client = client
         self._owns_client = client is None  # whether this object makes the client (so it can make another)
         self._bucket: Any = None
-        _GCS_BACKENDS.add(self)
+        _RESET_AFTER_FORK.add(self)
 
     def _blob(self, name: str):
         if self._bucket is None:
@@ -195,7 +206,7 @@ class GCSBackend(Backend):
     def __setstate__(self, state) -> None:
         self.__dict__.update(state)
         self._owns_client = True  # the client that was given (if any) was not pickled: this object makes its own
-        _GCS_BACKENDS.add(self)
+        _RESET_AFTER_FORK.add(self)
 
     def _reset_after_fork(self) -> None:
         if self._owns_client:
@@ -203,18 +214,148 @@ class GCSBackend(Backend):
             self._bucket = None
 
 
-def _reset_gcs_backends_after_fork() -> None:
-    """Make a forked process drop the clients that its inherited ``GCSBackend``s made (see the class), so that it does not
-    share their open connections with its parent. Exceptions are only printed in an at-fork hook, so log them instead."""
-    for backend in list(_GCS_BACKENDS):
+def _cat(fs: Any, path: str) -> bytes:
+    return fs.cat_file(path)
+
+
+def _cat_range(fs: Any, path: str, start: int, end: int) -> bytes:
+    return fs.cat_file(path, start=start, end=end)
+
+
+def _exists(fs: Any, path: str) -> bool:
+    return fs.exists(path)
+
+
+def _size(fs: Any, path: str) -> int:
+    return int(fs.size(path))
+
+
+class FsspecBackend(Backend):
+    """Tiles under ``protocol://root`` on any storage that fsspec supports: ``s3://bucket/prefix`` (requires ``s3fs``),
+    ``memory://...``, and so on. The object ``name`` is at ``root/name``.
+
+    The filesystem is made on first use, with ``storage_options`` and fsspec's own configuration (the
+    ``FSSPEC_<PROTOCOL>_<OPTION>`` environment variables, such as ``FSSPEC_S3_REQUESTER_PAYS=true``, and
+    ``~/.config/fsspec``). For S3 the credentials are those of the default AWS credential chain, as for the ``aws`` command;
+    when there are none at all (and no option says how to authenticate), requests are anonymous, which reads public buckets.
+
+    If an operation is refused because of the credentials (missing, expired, or not allowed), the backend makes a new
+    filesystem, which reads the credentials there are now, and tries once more. So after renewing expired credentials (for
+    example ``aws sso login`` in a terminal), the next read in the same process works. If it is refused again,
+    ``PermissionError`` is raised, naming the object and saying what to check. Other errors are raised as they are: s3fs and
+    gcsfs already retry throttling, 5xx responses and connection errors.
+
+    Like :class:`GCSBackend`, the filesystem is not pickled, and a filesystem that this backend made is dropped in a forked
+    process (a DataLoader worker on Linux), which makes its own on first use. A ``filesystem`` that was passed in (for tests)
+    is kept in a forked process, used as is, and not made again after a refusal.
+    """
+
+    ranged_reads = True
+
+    def __init__(self, url: str, storage_options: dict | None = None, filesystem: Any = None) -> None:
+        protocol, root = split_url(url)
+        if filesystem is None:
+            check_protocol(protocol)
+        self.protocol, self.root = protocol, root.rstrip("/")
+        self.storage_options = dict(storage_options or {})
+        self._fs = filesystem
+        self._owns_fs = filesystem is None  # whether this object makes the filesystem (so it can make another)
+        # The options the filesystem is made with, and whether they are the S3 anonymous fallback: decided once (and again
+        # after a refusal), and pickled, so that DataLoader workers do not each look for AWS credentials.
+        self._options: dict | None = None
+        self._anonymous = False
+        self._lock = threading.Lock()
+        _RESET_AFTER_FORK.add(self)
+
+    def _filesystem(self) -> Any:
+        fs = self._fs
+        if fs is not None:
+            return fs
+        with self._lock:  # the IO threads may all get here at once
+            if self._fs is None:
+                if self._options is None:
+                    self._options, self._anonymous = filesystem_options(self.protocol, self.storage_options)
+                self._fs = make_filesystem(self.protocol, self._options, cached=False)
+            return self._fs
+
+    def _renew(self, refused: Any) -> Any:
+        """A new filesystem after ``refused`` was refused the credentials (unless another thread has made one already)."""
+        with self._lock:
+            if self._fs is refused:
+                self._options, self._anonymous = filesystem_options(self.protocol, self.storage_options, fresh=True)
+                self._fs = make_filesystem(self.protocol, self._options, cached=False)
+            return self._fs
+
+    def _call(self, name: str, op, *args):
+        """``op(fs, path, *args)``, made once more with a new filesystem if the credentials were refused."""
+        path = f"{self.root}/{name}"
+        fs = self._filesystem()
+        try:
+            return op(fs, path, *args)
+        except Exception as e:
+            if isinstance(e, FileNotFoundError) or not is_credential_error(e):
+                raise
+            error = e
+        if self._owns_fs:
+            try:
+                return op(self._renew(fs), path, *args)
+            except Exception as e:
+                if isinstance(e, FileNotFoundError) or not is_credential_error(e):
+                    raise
+                error = e
+        raise PermissionError(
+            f"{self.describe()}/{name}: access was refused: {error}\n"
+            f"{credentials_hint(self.describe(), anonymous=self._anonymous)}"
+        ) from error
+
+    def read(self, name: str) -> bytes:
+        return self._call(name, _cat)
+
+    def exists(self, name: str) -> bool:
+        return self._call(name, _exists)
+
+    def size(self, name: str) -> int:
+        return self._call(name, _size)
+
+    def read_range(self, name: str, offset: int, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        return self._call(name, _cat_range, offset, offset + length)  # fsspec's `end` is exclusive
+
+    def describe(self) -> str:
+        return f"{self.protocol}://{self.root}"
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_fs"] = None
+        del state["_lock"]
+        return state
+
+    def __setstate__(self, state) -> None:
+        self.__dict__.update(state)
+        self._owns_fs = True  # the filesystem that was given (if any) was not pickled: this object makes its own
+        self._lock = threading.Lock()
+        _RESET_AFTER_FORK.add(self)
+
+    def _reset_after_fork(self) -> None:
+        self._lock = threading.Lock()  # another thread of the parent may have held it at the fork
+        if self._owns_fs:
+            self._fs = None
+
+
+def _reset_backends_after_fork() -> None:
+    """Make a forked process drop the clients and filesystems that its inherited backends made (see :class:`GCSBackend` and
+    :class:`FsspecBackend`), so that it does not share their open connections with its parent. Exceptions are only printed
+    in an at-fork hook, so log them instead."""
+    for backend in list(_RESET_AFTER_FORK):
         try:
             backend._reset_after_fork()
         except Exception:  # pragma: no cover
-            logger.exception("could not reset a GCSBackend in a forked process")
+            logger.exception("could not reset a %s in a forked process", type(backend).__name__)
 
 
 if hasattr(os, "register_at_fork"):  # not on Windows, where there is no fork
-    os.register_at_fork(after_in_child=_reset_gcs_backends_after_fork)
+    os.register_at_fork(after_in_child=_reset_backends_after_fork)
 
 
 class ThrottledBackend(Backend):
@@ -336,16 +477,34 @@ class RangeFile(io.RawIOBase):
         return len(data)
 
 
-def open_backend(uri: str | Backend) -> Backend:
-    """``Backend`` from a local path, ``file://`` or ``gs://bucket/prefix`` URI (or pass a Backend through)."""
+def open_backend(uri: str | Backend, storage_options: dict | None = None) -> Backend:
+    """The :class:`Backend` for ``uri``: a local path or ``file://`` URI gives a :class:`LocalBackend`, ``gs://bucket/prefix``
+    a :class:`GCSBackend`, and any other ``protocol://`` that fsspec supports (``s3://bucket/prefix``, ...) an
+    :class:`FsspecBackend` made with ``storage_options``. A :class:`Backend` is returned as it is.
+
+    Raises ``ValueError`` for a protocol that fsspec does not know, ``ImportError`` (saying what to install) when its package
+    is missing, and ``ValueError`` for ``storage_options`` where they do not apply (a Backend, a local path, or ``gs://``,
+    whose backend takes its credentials from google-cloud-storage).
+    """
     if isinstance(uri, Backend):
+        if storage_options:
+            raise ValueError(
+                "storage_options apply only to a URI: make the Backend that is passed in with them instead"
+            )
         return uri
     uri = str(uri)
-    if uri.startswith("gs://"):
-        bucket, _, prefix = uri[len("gs://") :].partition("/")
-        return GCSBackend(bucket, prefix)
     if uri.startswith("file://"):
         uri = uri[len("file://") :]
-    if "://" in uri:
-        raise ValueError(f"unsupported URI scheme in {uri!r} (supported: local paths, file://, gs://)")
-    return LocalBackend(uri)
+    if "://" not in uri:
+        if storage_options:
+            raise ValueError(f"storage_options do not apply to a local path ({uri!r}); leave them out")
+        return LocalBackend(uri)
+    if uri.startswith("gs://"):
+        if storage_options:
+            raise ValueError(
+                "storage_options do not apply to gs:// datasets, which are read with google-cloud-storage and its "
+                "Application Default Credentials; leave them out"
+            )
+        bucket, _, prefix = uri[len("gs://") :].partition("/")
+        return GCSBackend(bucket, prefix)
+    return FsspecBackend(uri, storage_options)

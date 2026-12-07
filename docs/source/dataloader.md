@@ -11,7 +11,7 @@ for this kind of data.
 import numpy as np
 from deltacells import open_dataset
 
-ds = open_dataset("my_dataset")  # a directory, or "gs://bucket/prefix"
+ds = open_dataset("my_dataset")  # a directory, or "gs://bucket/prefix", "s3://bucket/prefix"
 ds.n_cells, ds.n_genes, ds.n_tiles
 
 batch = ds.get_batch(np.array([5, 99_000, 12]))  # any global cell indices, in any order
@@ -22,6 +22,22 @@ batch.to_torch_csr()  # a torch.sparse_csr tensor sharing the memory
 
 Columns are in the stored gene order (genes sorted by decreasing total counts). `ds.var_names` gives the gene names in that
 order, and `ds.gene_order` the original column of each stored gene.
+
+### From cloud storage
+
+`gs://` datasets are read with google-cloud-storage (the `gcs` extra) and the Google Application Default Credentials.
+`s3://` datasets (the `s3` extra), and any other URL that [fsspec](https://filesystem-spec.readthedocs.io) supports, are read
+with fsspec. For S3 the credentials are those of the default AWS credential chain, as for the `aws` command (`AWS_PROFILE`,
+`~/.aws`, the machine's role); with none at all, requests are anonymous, which reads public buckets. If the credentials expire
+during a long session (a notebook, a training job), renew them in a terminal (for example `aws sso login`): the next read
+looks them up again, with no need to restart Python.
+
+Options of the fsspec filesystem, never credentials, go in `storage_options`, or in fsspec's environment variables
+`FSSPEC_<PROTOCOL>_<OPTION>`:
+
+```python
+ds = open_dataset("s3://bucket/prefix", storage_options={"requester_pays": True})  # or FSSPEC_S3_REQUESTER_PAYS=true
+```
 
 ## What a loader needs
 
@@ -103,8 +119,8 @@ GPU before densifying it: a dense batch of 5,000 cells by 30,000 genes is 600 MB
   at once. One that touches more, such as a random sample from the whole dataset, is read as a stream: the start of each tile
   (its `indptr`, about 8 bytes per cell, one small ranged read) is read first to lay out the output, then the tiles are
   fetched through a window of `max_prefetch_tiles`, decoded and gathered one at a time, so memory does not grow with the number
-  of tiles and no tile is read in full twice. This needs a backend with ranged reads, which the local and `gs://` backends
-  have (a custom `Backend` sets `ranged_reads = True` once its `read_range` is a real ranged read; otherwise such a batch
+  of tiles and no tile is read in full twice. This needs a backend with ranged reads, which the local, `gs://` and fsspec
+  (`s3://`, ...) backends have (a custom `Backend` sets `ranged_reads = True` once its `read_range` is a real ranged read; otherwise such a batch
   raises `NotImplementedError`). It is still slow to read a few cells from each of many tiles, as every tile is read and
   decoded whole: read the cells of a tile together instead.
 * **Prefetch.** `prefetch` starts fetching and parsing tiles on background threads, which hides the latency of a bucket. The
@@ -116,7 +132,8 @@ GPU before densifying it: a dense batch of 5,000 cells by 30,000 genes is 600 MB
 * **Pickling and forking.** The dataset object can be pickled, which is how it reaches the `DataLoader` workers when they are
   started by `spawn`. Caches and threads are rebuilt in each worker. Workers started by `fork` (the default on Linux) get the
   same fresh state: a forked process starts with empty caches and no threads, so it is safe to read from the dataset in the
-  main process before creating the `DataLoader`. A `GCSBackend` likewise makes its own client in a forked process.
+  main process before creating the `DataLoader`. A `GCSBackend` likewise makes its own client in a forked process, and an
+  `FsspecBackend` (`s3://`, ...) its own filesystem.
 * **Fewer copies.** To avoid one copy between the worker and the training process, allocate the output tensors in shared memory
   and pass them to `get_batch` (`batch_nnz` gives the size). The reference loader does this.
 

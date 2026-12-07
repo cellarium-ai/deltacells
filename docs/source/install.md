@@ -26,6 +26,7 @@ The core package needs only `numpy` and `scipy`. Install extras for the features
 | `obs` | pyarrow, pandas | storing and reading cell metadata (obs) and the gene table (var) |
 | `torch` | PyTorch | `SparseBatch.to_torch_csr()` and the PyTorch data loading examples |
 | `gcs` | google-cloud-storage, fsspec, gcsfs | reading and converting from and to `gs://` paths |
+| `s3` | fsspec, s3fs | reading and converting from and to `s3://` paths (AWS S3) |
 
 For example:
 
